@@ -1,0 +1,230 @@
+#import "route.h"
+#import "dac_settings.h"
+
+@implementation Route {
+    AudioObjectID endpoint, tap, playback, destination;
+    AudioDeviceIOProcID proc;
+    NSString *anchor;
+    int lock;
+    Engine engine;
+    DACSettings settings;
+}
+- (instancetype)init {
+    if ((self = [super init])) lock = -1;
+    return self;
+}
++ (AudioObjectID)systemOutput { return defaultOutput(); }
++ (BOOL)isSystemOutput {
+    AudioObjectID device=0;
+    CFStringRef uid=NULL;
+    if (get(kAudioObjectSystemObject,kAudioHardwarePropertyDefaultOutputDevice,kAudioObjectPropertyScopeGlobal,sizeof(device),&device) ||
+        get(device,kAudioDevicePropertyDeviceUID,kAudioObjectPropertyScopeGlobal,sizeof(uid),&uid) || !uid) return NO;
+    return [CFBridgingRelease(uid) isEqual:@"local.audio.mac-eq.endpoint"];
+}
+static NSDictionary *outputsOfType(UInt32 type) {
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    AudioObjectPropertyAddress a = {kAudioHardwarePropertyDevices,kAudioObjectPropertyScopeGlobal,0};
+    UInt32 bytes = 0;
+    check(AudioObjectGetPropertyDataSize(kAudioObjectSystemObject,&a,0,NULL,&bytes), @"Count devices");
+    if (!bytes) return result;
+    NSMutableData *data = [NSMutableData dataWithLength:bytes];
+    AudioObjectID *ids = data.mutableBytes;
+    check(AudioObjectGetPropertyData(kAudioObjectSystemObject,&a,0,NULL,&bytes,ids), @"List devices");
+    for (size_t i=0; i<bytes/sizeof(*ids); i++) {
+        AudioStreamBasicDescription f = {0};
+        if (get(ids[i],kAudioDevicePropertyStreamFormat,kAudioDevicePropertyScopeOutput,sizeof(f),&f)) continue;
+        UInt32 transport = 0;
+        if (get(ids[i],kAudioDevicePropertyTransportType,kAudioObjectPropertyScopeGlobal,sizeof(transport),&transport)
+            || transport != type || f.mChannelsPerFrame != 2) continue;
+        result[@(ids[i])] = stringProperty(ids[i],kAudioObjectPropertyName);
+    }
+    return result;
+}
++ (NSDictionary *)outputs { return outputsOfType(kAudioDeviceTransportTypeUSB); }
+
+static OSStatus setProperty(AudioObjectID id, AudioObjectPropertySelector selector, UInt32 size, const void *value) {
+    AudioObjectPropertyAddress a = {selector,kAudioObjectPropertyScopeGlobal,0};
+    return AudioObjectSetPropertyData(id,&a,0,NULL,size,value);
+}
+
+static Float64 nominalRate(AudioObjectID device) {
+    Float64 rate = 0;
+    check(get(device,kAudioDevicePropertyNominalSampleRate,kAudioObjectPropertyScopeGlobal,sizeof(rate),&rate),@"Read device rate");
+    return rate;
+}
+
+static void matchRate(AudioObjectID device, Float64 rate) {
+    if (nominalRate(device)==rate) return;
+    check(setProperty(device,kAudioDevicePropertyNominalSampleRate,sizeof(rate),&rate),@"Set matching sample rate");
+    for (int i=0;i<100;i++) {
+        if (nominalRate(device)==rate) return;
+        usleep(10000);
+    }
+    [NSException raise:@"AudioError" format:@"Device did not accept %.0f Hz.",rate];
+}
+
+static pid_t hogOwner(AudioObjectID device) {
+    pid_t owner = -1;
+    check(get(device,kAudioDevicePropertyHogMode,kAudioObjectPropertyScopeGlobal,sizeof(owner),&owner),@"Read DAC hog ownership");
+    return owner;
+}
+
+static NSDictionary *publicEndpointSpec(NSString *anchor) {
+    return @{@kAudioAggregateDeviceNameKey:@"mac-eq",
+            @kAudioAggregateDeviceUIDKey:@"local.audio.mac-eq.endpoint",
+            @kAudioAggregateDeviceIsPrivateKey:@NO, @kAudioAggregateDeviceMainSubDeviceKey:anchor,
+            @kAudioAggregateDeviceSubDeviceListKey:@[@{@kAudioSubDeviceUIDKey:anchor}]};
+}
+- (void)setEndpointClock:(NSString *)uid {
+    CFStringRef clock = (__bridge CFStringRef)uid;
+    CFArrayRef members = (__bridge CFArrayRef)@[uid];
+    check(setProperty(endpoint,kAudioAggregateDevicePropertyFullSubDeviceList,sizeof(members),&members),@"Set mac-eq clock hardware");
+    check(setProperty(endpoint,kAudioAggregateDevicePropertyMainSubDevice,sizeof(clock),&clock),@"Select mac-eq clock source");
+    for (int i=0;i<100;i++) {
+        if ([stringProperty(endpoint,kAudioAggregateDevicePropertyMainSubDevice) isEqual:uid]) return;
+        usleep(10000);
+    }
+    [NSException raise:@"AudioError" format:@"Clock selection did not take effect."];
+}
+- (void)stopPlayback {
+    if (proc) {
+        AudioDeviceStop(playback,proc);
+        AudioDeviceDestroyIOProcID(playback,proc);
+        proc = NULL;
+    }
+    if (playback) AudioHardwareDestroyAggregateDevice(playback);
+    playback = 0;
+    if (destination) {
+        pid_t owner = -1;
+        if (!get(destination,kAudioDevicePropertyHogMode,kAudioObjectPropertyScopeGlobal,sizeof(owner),&owner) && owner==getpid()) {
+            restoreDAC(destination,&settings);
+            check(setProperty(destination,kAudioDevicePropertyHogMode,sizeof(owner),&owner),@"Release DAC hog ownership");
+        }
+        settings=(DACSettings){0};
+        destination = 0;
+        [self setEndpointClock:anchor];
+    }
+    filter_reset();
+}
+- (void)close {
+    @try { [self stopPlayback]; } @catch (NSException *e) { NSLog(@"%@",e.reason); }
+    if (tap) AudioHardwareDestroyProcessTap(tap);
+    if (endpoint) AudioHardwareDestroyAggregateDevice(endpoint);
+    if (lock >= 0) close(lock);
+    endpoint = tap = 0;
+    lock = -1;
+}
+- (void)prepare {
+    if (lock < 0) {
+        lock = lockEndpoint();
+        removeOldEndpoint();
+    }
+    if (!endpoint) {
+        NSNumber *builtIn = outputsOfType(kAudioDeviceTransportTypeBuiltIn).allKeys.firstObject;
+        if (!builtIn) [NSException raise:@"AudioError" format:@"No built-in standby clock is available."];
+        anchor = stringProperty(builtIn.unsignedIntValue,kAudioDevicePropertyDeviceUID);
+        NSDictionary *spec = publicEndpointSpec(anchor);
+        check(AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)spec,&endpoint),@"Publish mac-eq");
+    }
+    if (!tap) {
+        @try { [self refreshTap]; }
+        @catch (NSException *e) { [self close]; @throw; }
+    }
+}
+- (void)refreshTap {
+        AudioObjectID replacement=0;
+        // Scoped to the public endpoint. Our renderer writes only to the private device.
+        CATapDescription *desc = [[CATapDescription alloc] initExcludingProcesses:@[]
+            andDeviceUID:@"local.audio.mac-eq.endpoint" withStream:0];
+        desc.privateTap = YES;
+        desc.name = @"mac-eq input";
+        // Keep the endpoint silent even when no renderer is reading the tap.
+        desc.muteBehavior = CATapMuted;
+        OSStatus status = AudioHardwareCreateProcessTap(desc,&replacement);
+        if (status) {
+
+            check(status, @"Capture mac-eq (allow system audio recording in Privacy & Security)");
+        }
+        if (tap) AudioHardwareDestroyProcessTap(tap);
+        tap=replacement;
+}
+- (double)start:(AudioObjectID)device { return [self start:device volumeOverride:nil]; }
+- (double)start:(AudioObjectID)device volumeOverride:(NSNumber *)override {
+    return [self start:device volumeOverride:override rate:0];
+}
+- (double)runningRate { return proc ? engine.rate : 0; }
+- (double)start:(AudioObjectID)device volumeOverride:(NSNumber *)override rate:(double)rate {
+    if (![Route outputs][@(device)]) [NSException raise:@"AudioError" format:@"Choose a connected stereo USB DAC."];
+    Float64 requested = rate>0 ? rate : nominalRate(device);
+    [self prepare];
+    NSString *uid = stringProperty(device,kAudioDevicePropertyDeviceUID);
+    AudioStreamBasicDescription f = {0};
+    [self stopPlayback];
+    @try {
+        pid_t owner = hogOwner(device);
+        if (owner != -1 && owner != getpid())
+            [NSException raise:@"AudioError" format:@"DAC is owned by process %d.",owner];
+        if (owner == -1) check(setProperty(device,kAudioDevicePropertyHogMode,sizeof(owner),&owner),@"Acquire DAC hog mode");
+        destination = device;
+        if (hogOwner(device)!=getpid()) [NSException raise:@"AudioError" format:@"Could not acquire exclusive access to the DAC."];
+        double gain=captureVolume(device,&settings);
+        if (override) gain=override.doubleValue;
+        matchRate(device,requested);
+        configureInt32(device,requested,&settings);
+        NSData *data=physicalFormats(settings.stream);
+        const AudioStreamRangedDescription *formats=data.bytes;
+        NSMutableArray *ranges=[NSMutableArray array];
+        for (NSUInteger i=0;i<data.length/sizeof(*formats);i++) {
+            AudioStreamBasicDescription format=formats[i].mFormat;
+            if (isInt32Stereo(format,format.mSampleRate)) {
+                AudioValueRange r=formats[i].mSampleRateRange;
+                [ranges addObject:[NSValue valueWithBytes:&r objCType:@encode(AudioValueRange)]];
+            }
+        }
+        _rateRanges=[ranges copy];
+        [self setEndpointClock:uid];
+        matchRate(endpoint,requested);
+        [self refreshTap];
+        NSString *tapUID = stringProperty(tap,kAudioTapPropertyUID);
+        NSDictionary *spec = @{@kAudioAggregateDeviceNameKey:@"mac-eq playback",
+            @kAudioAggregateDeviceUIDKey:[@"local.audio.mac-eq.playback." stringByAppendingString:NSUUID.UUID.UUIDString],
+            @kAudioAggregateDeviceIsPrivateKey:@YES, @kAudioAggregateDeviceMainSubDeviceKey:uid,
+            @kAudioAggregateDeviceSubDeviceListKey:@[@{@kAudioSubDeviceUIDKey:uid}],
+            @kAudioAggregateDeviceTapListKey:@[@{@kAudioSubTapUIDKey:tapUID,@kAudioSubTapDriftCompensationKey:@NO}]};
+        check(AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)spec,&playback),@"Create playback route");
+        matchRate(playback,requested);
+        check(get(playback,kAudioDevicePropertyStreamFormat,kAudioDevicePropertyScopeOutput,sizeof(f),&f),@"Read playback format");
+        requireStereo(f);
+        AudioStreamBasicDescription input = {0};
+        check(get(tap,kAudioTapPropertyFormat,kAudioObjectPropertyScopeGlobal,sizeof(input),&input),@"Read tap format");
+        requireStereo(input);
+        if (input.mSampleRate!=requested || f.mSampleRate!=requested || nominalRate(device)!=requested)
+            [NSException raise:@"AudioError" format:@"Requested %.0f Hz; tap %.0f, DAC %.0f, renderer %.0f.",requested,input.mSampleRate,nominalRate(device),f.mSampleRate];
+        engine.rate = requested;
+        atomic_store(&engine.badLayout,false);
+        destination = device;
+        check(AudioDeviceCreateIOProcID(playback,render,&engine,&proc),@"Register renderer");
+        AudioStreamBasicDescription physical={0};
+        check(get(settings.stream,kAudioStreamPropertyPhysicalFormat,kAudioObjectPropertyScopeGlobal,sizeof(physical),&physical),@"Verify DAC format");
+        if (!isInt32Stereo(physical,requested)) [NSException raise:@"AudioError" format:@"DAC did not retain its 32-bit integer output format."];
+        filter_set_volume(gain);
+        setFullVolume(device,&settings);
+        check(AudioDeviceStart(playback,proc),@"Start renderer");
+        return gain;
+    } @catch (NSException *e) {
+        [self stopPlayback];
+        @throw;
+    }
+}
+- (BOOL)healthy {
+    UInt32 alive = 0;
+    double rate = 0;
+    pid_t owner = -1;
+    AudioStreamBasicDescription physical={0};
+    return proc && !get(settings.stream,kAudioStreamPropertyPhysicalFormat,kAudioObjectPropertyScopeGlobal,sizeof(physical),&physical) &&
+        isInt32Stereo(physical,engine.rate) && !get(destination,kAudioDevicePropertyHogMode,kAudioObjectPropertyScopeGlobal,sizeof(owner),&owner) && owner==getpid() &&
+        !get(endpoint,kAudioDevicePropertyNominalSampleRate,kAudioObjectPropertyScopeGlobal,sizeof(rate),&rate) && rate==engine.rate && !atomic_load(&engine.badLayout) &&
+        !get(destination,kAudioDevicePropertyDeviceIsAlive,kAudioObjectPropertyScopeGlobal,sizeof(alive),&alive) && alive &&
+        !get(playback,kAudioDevicePropertyNominalSampleRate,kAudioObjectPropertyScopeGlobal,sizeof(rate),&rate) && rate == engine.rate;
+}
+@end

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.audio.mac-eq</string>
+<key>CFBundleExecutable</key><string>mac-eq</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>14.2</string>
+<key>CFBundleName</key><string>mac-eq</string>
+<key>NSAudioCaptureUsageDescription</key><string>Process system playback through your local EQ filter.</string>
+</dict></plist>
