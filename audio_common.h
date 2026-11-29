@@ -8,12 +8,75 @@
 #include <fcntl.h>
 #include <stdatomic.h>
 #include <unistd.h>
-#include "filter.h"
+#include "output_dsp.h"
+#include "fir.h"
+
+typedef struct FIRSwap {
+    struct fir_stream *stream;
+    size_t warmup, fadeLength, faded;
+    struct FIRSwap *next;
+} FIRSwap;
 
 typedef struct {
     double rate;
     atomic_bool badLayout;
+    struct fir_stream *fir;
+    _Atomic(FIRSwap *) pending, retired;
+    FIRSwap *transition;
+    atomic_bool eqEnabled;
+    _Atomic double bypassMultiplier;
 } Engine;
+
+static inline void renderEQPath(struct fir_stream *fir, const float *input, float *output,
+                                size_t frames, double rate, bool enabled, double trim)
+{
+    if (fir) fir_process(fir,input,output,frames,enabled,trim);
+    else parametric_eq_process(input,output,frames,rate);
+}
+
+// Only the audio callback owns transition and fir while playback is running.
+static inline void renderEQ(Engine *engine, const float *input, float *output, size_t frames)
+{
+    if (!engine->transition && atomic_load(&engine->pending)) {
+        engine->transition=atomic_exchange(&engine->pending,NULL);
+        if (engine->transition && !engine->transition->stream && engine->fir)
+            parametric_eq_reset();
+    }
+    FIRSwap *swap=engine->transition;
+    bool enabled=atomic_load(&engine->eqEnabled);
+    double trim=atomic_load(&engine->bypassMultiplier);
+    while (swap && frames) {
+        float incoming[2*512];
+        size_t n=MIN(frames,512);
+        if (swap->stream || engine->fir)
+            renderEQPath(swap->stream,input,incoming,n,engine->rate,enabled,trim);
+        renderEQPath(engine->fir,input,output,n,engine->rate,enabled,trim);
+        // A rapid reversal can cancel an unstarted FIR. Advance the single
+        // parametric cascade only once in that case.
+        if (!swap->stream && !engine->fir) swap->faded=swap->fadeLength;
+        for (size_t i=0;(swap->stream || engine->fir) && i<n;i++) {
+            if (swap->warmup) { --swap->warmup; continue; }
+            if (swap->faded<swap->fadeLength) ++swap->faded;
+            double mix=(double)swap->faded/swap->fadeLength;
+            for (size_t ch=0;ch<2;ch++) {
+                size_t j=2*i+ch;
+                output[j]+=(incoming[j]-output[j])*mix;
+            }
+        }
+        input+=2*n; output+=2*n; frames-=n;
+        if (swap->faded==swap->fadeLength) {
+            struct fir_stream *previous=engine->fir;
+            engine->fir=swap->stream;
+            swap->stream=previous;
+            engine->transition=NULL;
+            // The control queue frees completed swaps outside the callback.
+            swap->next=atomic_load(&engine->retired);
+            while (!atomic_compare_exchange_weak(&engine->retired,&swap->next,swap)) {}
+            swap=NULL;
+        }
+    }
+    if (frames) renderEQPath(engine->fir,input,output,frames,engine->rate,enabled,trim);
+}
 
 static inline OSStatus render(AudioObjectID device, const AudioTimeStamp *now,
                        const AudioBufferList *in, const AudioTimeStamp *inputTime,
@@ -28,7 +91,10 @@ static inline OSStatus render(AudioObjectID device, const AudioTimeStamp *now,
         if (src->mData && dst->mData && src->mNumberChannels == 2 &&
             dst->mNumberChannels == 2 && src->mDataByteSize == dst->mDataByteSize &&
             dst->mDataByteSize % (2 * sizeof(float)) == 0) {
-            filter(src->mData, dst->mData, dst->mDataByteSize / (2 * sizeof(float)), engine->rate);
+            size_t frames=dst->mDataByteSize/(2*sizeof(float));
+            const float *input=src->mData;
+            renderEQ(engine,input,dst->mData,frames);
+            output_volume_apply(dst->mData,frames,engine->rate);
             return noErr;
         }
     }

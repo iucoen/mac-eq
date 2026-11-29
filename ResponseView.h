@@ -2,7 +2,14 @@
 #include <stdio.h>
 #include "eq.h"
 
+enum { FrequencyPanelHeight = 220 };
+
 @interface ResponseView : NSView
 @property(nonatomic) double sampleRate;
 @property(nonatomic) struct EqualizerPreset preset;
+@end
+
+@interface FIRPlotsView : NSView
+@property(nonatomic,copy) NSData *plot;
+@property(nonatomic) double bypassTrimDB;
 @end

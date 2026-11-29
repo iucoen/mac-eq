@@ -20,13 +20,20 @@ static void caption(NSString *text, NSPoint point, CGFloat alignment) {
     point.x-=alignment*[text sizeWithAttributes:style].width;
     [text drawAtPoint:point withAttributes:style];
 }
+// Both modes reserve the same top panel and use identical axis margins.
+enum { responseLimitDB=12, responseGridStepDB=3 };
+
+static NSRect frequencyPlot(NSRect bounds) {
+    return NSMakeRect(NSMinX(bounds)+54,NSMaxY(bounds)-FrequencyPanelHeight+35,
+                      NSWidth(bounds)-76,FrequencyPanelHeight-60);
+}
 @implementation ResponseView
 - (void)setSampleRate:(double)rate { _sampleRate=rate; self.needsDisplay=YES; }
 - (void)setPreset:(struct EqualizerPreset)preset { _preset=preset; self.needsDisplay=YES; }
 - (void)drawRect:(NSRect)dirty {
     (void)dirty;
     double rate=_sampleRate>0 ? _sampleRate : 48000;
-    NSRect plot=NSMakeRect(40,35,NSWidth(self.bounds)-58,NSHeight(self.bounds)-60);
+    NSRect plot=frequencyPlot(self.bounds);
     struct BiQuadIIRFilter stages[MAX_EQ_FILTERS];
     EqualizerLoadFilters(&_preset,(unsigned)rate,stages);
     double limit=fmin(20000,rate/2);
@@ -37,19 +44,15 @@ static void caption(NSString *text, NSPoint point, CGFloat alignment) {
         if(fc>=20 && fc<=limit) [samples addObject:@(fc)];
     }
     [samples sortUsingSelector:@selector(compare:)];
-    double lo=-6,hi=6;
+    const double lo=-responseLimitDB, hi=responseLimitDB;
     NSPoint points[641+MAX_EQ_FILTERS];
     for(NSUInteger i=0;i<samples.count;i++) {
         double f=samples[i].doubleValue;
         double db=responseDB(stages,_preset.num_filters,f,rate);
         points[i]=NSMakePoint(NSMinX(plot)+plot.size.width*log10(f/20)/3,db);
-        lo=fmin(lo,fmax(-120,db)); hi=fmax(hi,db);
     }
-    double step=6;
-    while ((hi-lo)/step>5) step*=2;
-    lo=floor(lo/step)*step; hi=ceil(hi/step)*step;
     NSBezierPath *grid=[NSBezierPath bezierPath];
-    for(double db=lo;db<=hi;db+=step) {
+    for(double db=lo;db<=hi;db+=responseGridStepDB) {
         CGFloat y=plot.origin.y+(db-lo)*plot.size.height/(hi-lo);
         [grid moveToPoint:NSMakePoint(plot.origin.x,y)];
         [grid lineToPoint:NSMakePoint(NSMaxX(plot),y)];
@@ -64,9 +67,7 @@ static void caption(NSString *text, NSPoint point, CGFloat alignment) {
                 NSMakePoint(x,plot.origin.y-16),.5);
     }
     [NSColor.separatorColor setStroke]; grid.lineWidth=.6; [grid stroke];
-    caption(@"EQ response · Gain (dB)",NSMakePoint(plot.origin.x,NSMaxY(plot)+6),0);
-    caption([NSString stringWithFormat:_sampleRate>0 ? @"%g kHz" : @"Preview at %g kHz",rate/1000],
-            NSMakePoint(NSMaxX(plot),NSMaxY(plot)+6),1);
+    caption(@"Parametric EQ response · Gain (dB)",NSMakePoint(plot.origin.x,NSMaxY(plot)+6),0);
     caption(@"Frequency (Hz)",NSMakePoint(NSMidX(plot),0),.5);
     [NSGraphicsContext saveGraphicsState];
     NSRectClip(plot);
@@ -78,5 +79,99 @@ static void caption(NSString *text, NSPoint point, CGFloat alignment) {
     }
     [NSColor.controlAccentColor setStroke]; line.lineWidth=2; [line stroke];
     [NSGraphicsContext restoreGraphicsState];
+}
+@end
+
+#import "fir.h"
+static double meanMagnitudeDB(double leftDB, double rightDB) {
+    double left=pow(10,leftDB/20);
+    double right=pow(10,rightDB/20);
+    return 20*log10((left+right)*0.5);
+}
+
+@implementation FIRPlotsView {
+    NSSegmentedControl *channels;
+}
+- (instancetype)initWithFrame:(NSRect)frame {
+    if ((self=[super initWithFrame:frame])) {
+        channels=[NSSegmentedControl segmentedControlWithLabels:@[@"Average",@"L",@"R"]
+            trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(selectChannel:)];
+        channels.selectedSegment=0;
+        channels.accessibilityLabel=@"Plot channel";
+        [channels sizeToFit];
+        [channels setFrameOrigin:NSMakePoint((NSWidth(frame)-NSWidth(channels.frame))/2,
+                                            NSHeight(frame)-2*FrequencyPanelHeight-NSHeight(channels.frame)-6)];
+        [self addSubview:channels];
+    }
+    return self;
+}
+- (void)selectChannel:(id)sender {
+    self.needsDisplay=YES;
+}
+- (void)setPlot:(NSData *)data {
+    _plot=[data copy];
+    self.needsDisplay=YES; }
+- (void)setBypassTrimDB:(double)db { _bypassTrimDB=db; self.needsDisplay=YES; }
+- (void)drawRect:(NSRect)dirty {
+    (void)dirty;
+    if (_plot.length!=sizeof(struct fir_plot)) return;
+    const struct fir_plot *p=_plot.bytes;
+    NSInteger selection=channels.selectedSegment;
+    for(int chart=0;chart<2;chart++) {
+        BOOL delay=chart==1;
+        NSRect plot=NSOffsetRect(frequencyPlot(self.bounds),0,delay ? -FrequencyPanelHeight : 0);
+        double low=delay?0:-responseLimitDB, high=delay?1:responseLimitDB;
+        NSPoint points[FIRPlotPoints];
+        for(int i=0;i<FIRPlotPoints;i++) {
+            double values[2];
+            for(int ch=0;ch<2;ch++) {
+                values[ch]=delay ? p->delay_ms[i][ch] : p->gain_db[i][ch]-(p->bypass_db+_bypassTrimDB);
+                if (delay && isfinite(values[ch])) {
+                    low=fmin(low,values[ch]); high=fmax(high,values[ch]);
+                }
+            }
+            double value;
+            if (selection==0)
+                value=delay ? (values[0]+values[1])*0.5 : meanMagnitudeDB(values[0],values[1]);
+            else value=values[selection-1];
+            points[i]=NSMakePoint(plot.origin.x+plot.size.width*log10(fmax(20,p->frequency[i])/20)/3,value);
+        }
+        NSBezierPath *grid=[NSBezierPath bezierPath];
+        int divisions=delay ? 4 : 2*responseLimitDB/responseGridStepDB;
+        for(int j=0;j<=divisions;j++) {
+            CGFloat y=plot.origin.y+plot.size.height*j/divisions;
+            [grid moveToPoint:NSMakePoint(plot.origin.x,y)];
+            [grid lineToPoint:NSMakePoint(NSMaxX(plot),y)];
+            caption(!delay && j==divisions/2 ? @"0 dB" : [NSString stringWithFormat:@"%.4g",low+(high-low)*j/divisions],NSMakePoint(plot.origin.x-5,y-6),1);
+        }
+        for(NSNumber *tick in @[@20,@50,@100,@200,@500,@1000,@2000,@5000,@10000,@20000]) {
+            double f=tick.doubleValue;
+            CGFloat x=plot.origin.x+plot.size.width*log10(f/20)/3;
+            [grid moveToPoint:NSMakePoint(x,plot.origin.y)]; [grid lineToPoint:NSMakePoint(x,NSMaxY(plot))];
+            caption(f<1000 ? tick.stringValue : [NSString stringWithFormat:@"%gk",f/1000],NSMakePoint(x,plot.origin.y-15),.5);
+        }
+        [NSColor.separatorColor setStroke]; grid.lineWidth=.6; [grid stroke];
+        if (!delay) {
+            NSBezierPath *reference=[NSBezierPath bezierPath];
+            [reference moveToPoint:NSMakePoint(NSMinX(plot),NSMidY(plot))];
+            [reference lineToPoint:NSMakePoint(NSMaxX(plot),NSMidY(plot))];
+            [NSColor.secondaryLabelColor setStroke];
+            reference.lineWidth=1.25;
+            [reference stroke];
+        }
+        caption(delay?@"Filter group delay (ms)":@"Frequency response (dB relative to bypass)",NSMakePoint(plot.origin.x,NSMaxY(plot)+8),0);
+        caption(@"Frequency (Hz)",NSMakePoint(NSMidX(plot),plot.origin.y-30),.5);
+        [NSGraphicsContext saveGraphicsState]; NSRectClip(plot);
+        NSBezierPath *path=[NSBezierPath bezierPath]; BOOL connected=NO;
+        for(int i=0;i<FIRPlotPoints;i++) {
+            NSPoint q=points[i];
+            if(!isfinite(q.y)) { connected=NO; continue; }
+            q.y=plot.origin.y+(q.y-low)*plot.size.height/(high-low);
+            if(connected) [path lineToPoint:q]; else [path moveToPoint:q];
+            connected=YES;
+        }
+        [NSColor.controlAccentColor setStroke]; path.lineWidth=2; [path stroke];
+        [NSGraphicsContext restoreGraphicsState];
+    }
 }
 @end

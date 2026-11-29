@@ -1,16 +1,21 @@
 #import "route.h"
+#import "WaveIR.h"
 #import "dac_settings.h"
 
+@interface Route ()
+@property(atomic,copy,readwrite) NSData *impulsePlot;
+@end
 @implementation Route {
     AudioObjectID endpoint, tap, playback, destination;
     AudioDeviceIOProcID proc;
     NSString *anchor;
     int lock;
     Engine engine;
+    WaveIR *impulse;
     DACSettings settings;
 }
 - (instancetype)init {
-    if ((self = [super init])) lock = -1;
+    if ((self = [super init])) { lock = -1; atomic_init(&engine.eqEnabled,true); atomic_init(&engine.bypassMultiplier,1); }
     return self;
 }
 + (AudioObjectID)systemOutput { return defaultOutput(); }
@@ -86,12 +91,49 @@ static NSDictionary *publicEndpointSpec(NSString *anchor) {
     }
     [NSException raise:@"AudioError" format:@"Clock selection did not take effect."];
 }
+- (void)setBypassTrimDB:(double)db { atomic_store(&engine.bypassMultiplier,pow(10,db/20)); }
+- (void)setEQEnabled:(BOOL)enabled { atomic_store(&engine.eqEnabled,enabled); }
+static void disposeSwaps(FIRSwap *swap) {
+    while (swap) {
+        FIRSwap *next=swap->next;
+        fir_destroy(swap->stream);
+        free(swap);
+        swap=next;
+    }
+}
+// Called after stopping I/O, when the callback no longer owns transition.
+- (void)clearSwaps {
+    disposeSwaps(atomic_exchange(&engine.pending,NULL));
+    disposeSwaps(engine.transition);
+    engine.transition=NULL;
+    disposeSwaps(atomic_exchange(&engine.retired,NULL));
+}
+- (void)setImpulse:(WaveIR *)candidate {
+    struct fir_stream *next=candidate ? [candidate newStreamAtRate:proc ? engine.rate : candidate.sourceRate] : NULL;
+    NSData *plot=next ? [NSData dataWithBytes:fir_plot_data(next) length:sizeof(struct fir_plot)] : nil;
+    if (proc && (candidate || impulse)) {
+        FIRSwap *swap=calloc(1,sizeof(*swap));
+        if (!swap) { fir_destroy(next); [NSException raise:@"ImpulseResponse" format:@"Could not allocate filter transition."]; }
+        swap->stream=next; // NULL selects the parametric renderer.
+        swap->warmup=next ? fir_warmup_frames(next) : 0;
+        swap->fadeLength=MAX(1,(size_t)round(engine.rate*.02));
+        disposeSwaps(atomic_exchange(&engine.pending,swap));
+        disposeSwaps(atomic_exchange(&engine.retired,NULL));
+    } else {
+        fir_destroy(next);
+    }
+    self.impulsePlot=plot;
+    impulse=candidate;
+}
 - (void)stopPlayback {
     if (proc) {
         AudioDeviceStop(playback,proc);
         AudioDeviceDestroyIOProcID(playback,proc);
         proc = NULL;
     }
+    [self clearSwaps];
+    fir_destroy(engine.fir);
+    engine.fir=NULL;
     if (playback) AudioHardwareDestroyAggregateDevice(playback);
     playback = 0;
     if (destination) {
@@ -104,7 +146,7 @@ static NSDictionary *publicEndpointSpec(NSString *anchor) {
         destination = 0;
         [self setEndpointClock:anchor];
     }
-    filter_reset();
+    output_dsp_reset();
 }
 - (void)close {
     @try { [self stopPlayback]; } @catch (NSException *e) { NSLog(@"%@",e.reason); }
@@ -201,15 +243,17 @@ static NSDictionary *publicEndpointSpec(NSString *anchor) {
         if (input.mSampleRate!=requested || f.mSampleRate!=requested || nominalRate(device)!=requested)
             [NSException raise:@"AudioError" format:@"Requested %.0f Hz; tap %.0f, DAC %.0f, renderer %.0f.",requested,input.mSampleRate,nominalRate(device),f.mSampleRate];
         engine.rate = requested;
+        engine.fir=impulse ? [impulse newStreamAtRate:requested] : NULL;
         atomic_store(&engine.badLayout,false);
         destination = device;
         check(AudioDeviceCreateIOProcID(playback,render,&engine,&proc),@"Register renderer");
         AudioStreamBasicDescription physical={0};
         check(get(settings.stream,kAudioStreamPropertyPhysicalFormat,kAudioObjectPropertyScopeGlobal,sizeof(physical),&physical),@"Verify DAC format");
         if (!isInt32Stereo(physical,requested)) [NSException raise:@"AudioError" format:@"DAC did not retain its 32-bit integer output format."];
-        filter_set_volume(gain);
+        output_dsp_set_volume(gain);
         setFullVolume(device,&settings);
         check(AudioDeviceStart(playback,proc),@"Start renderer");
+        if (engine.fir) self.impulsePlot=[NSData dataWithBytes:fir_plot_data(engine.fir) length:sizeof(struct fir_plot)];
         return gain;
     } @catch (NSException *e) {
         [self stopPlayback];
