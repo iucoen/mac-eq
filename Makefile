@@ -11,3 +11,9 @@ $(APP)/MacOS/mac-eq: App.m ResponseView.m ResponseView.h route.m route.h $(DSP) 
 	cp Info.plist $(APP)/Info.plist
 	$(CC) $(CFLAGS) -fobjc-arc App.m ResponseView.m route.m $(DSP) -framework Cocoa -framework ApplicationServices -framework CoreAudio -o $@
 	codesign --force --sign - mac-eq.app
+
+fft-real.o fft-convolute.o: CFLAGS += -Wno-missing-field-initializers -ffast-math
+fft_resample_test fft_convolute_test: fft-convolute.o fft-real.o
+
+fft-convolute.o: fft-convolute.h fft-real.h
+fft-real.o: fft-real.h fft-impl.h fft-twiddle.h
