@@ -6,13 +6,13 @@
 typedef float64x2_t R;
 #include <stdlib.h>
 
-enum { Hop=512, N=2*Hop, Bins=Hop+1, Guard=64 };
+enum { Guard=64 };
 struct fir_stream {
-    size_t partitions, head, offset;
+    size_t hop, partitions, head, offset;
     fft_plan *plan;
     fft_bin *kernels, *history;
-    fft_bin sum[Bins];
-    R block[N], ready[Hop], tail[Hop];
+    fft_bin *sum;
+    R *block, *ready, *tail;
     R *dryHistory;
     size_t dryLength, dryIndex, peak[2];
     struct fir_plot plot;
@@ -20,7 +20,7 @@ struct fir_stream {
     bool started;
 };
 
-size_t fir_warmup_frames(const struct fir_stream *s) { return Hop+s->plot.prepared_taps-1; }
+size_t fir_warmup_frames(const struct fir_stream *s) { return s->hop+s->plot.prepared_taps-1; }
 
 const struct fir_plot *fir_plot_data(const struct fir_stream *s) { return &s->plot; }
 
@@ -83,6 +83,7 @@ static bool analyze(struct fir_stream *s,const R *taps,size_t length,double rate
 
 void fir_destroy(struct fir_stream *s) {
     if (!s) return;
+    free(s->sum); free(s->block); free(s->ready); free(s->tail);
     free(s->dryHistory); fft_plan_destroy(s->plan); free(s->history); free(s->kernels); free(s);
 }
 
@@ -190,35 +191,44 @@ struct fir_stream *fir_create(const R *src,size_t length,double from,double to) 
     s->plot.source_taps=sourceLength;
     s->plot.prepared_taps=length;
     s->plot.source_rate=from;
-    s->dryLength=Hop+(s->peak[0]>s->peak[1] ? s->peak[0] : s->peak[1])+1;
+    size_t hop=512;
+    for (double threshold=88200; to>=threshold; threshold*=2) hop*=2;
+    s->hop=hop;
+    size_t n=2*hop, bins=hop+1;
+    s->dryLength=hop+(s->peak[0]>s->peak[1] ? s->peak[0] : s->peak[1])+1;
     s->dryHistory=calloc(s->dryLength,sizeof(R));
     if (!s->dryHistory || !analyze(s,src,length,to)) {
         fir_destroy(s); free(converted); return NULL;
     }
-    s->partitions=(length+Hop-1)/Hop;
-    s->plan=fft_plan_create(N);
-    s->kernels=calloc(s->partitions*Bins,sizeof(fft_bin));
-    s->history=calloc(s->partitions*Bins,sizeof(fft_bin));
-    if (!s->plan || !s->kernels || !s->history) {
+    s->partitions=(length+hop-1)/hop;
+    s->plan=fft_plan_create(n);
+    s->kernels=calloc(s->partitions*bins,sizeof(fft_bin));
+    s->history=calloc(s->partitions*bins,sizeof(fft_bin));
+    s->block=calloc(n,sizeof(R));
+    s->sum=calloc(bins,sizeof(fft_bin));
+    s->ready=calloc(hop,sizeof(R));
+    s->tail=calloc(hop,sizeof(R));
+    if (!s->block || !s->sum || !s->ready || !s->tail || !s->plan || !s->kernels || !s->history) {
         fir_destroy(s); free(converted); return NULL;
     }
     for (size_t p=0;p<s->partitions;p++) {
-        memset(s->block,0,sizeof(s->block));
-        for (size_t j=0;j<Hop && p*Hop+j<length;j++) s->block[j]=src[p*Hop+j]/N;
-        fft_forward_real(s->plan,s->block,s->kernels+p*Bins);
+        memset(s->block,0,n*sizeof(R));
+        for (size_t j=0;j<hop && p*hop+j<length;j++) s->block[j]=src[p*hop+j]/(double)n;
+        fft_forward_real(s->plan,s->block,s->kernels+p*bins);
     }
     free(converted); s->wet=1;
     return s;
 }
 
 static void finishBlock(struct fir_stream *s) {
-    memset(s->block+Hop,0,Hop*sizeof(R));
-    fft_forward_real(s->plan,s->block,s->history+s->head*Bins);
-    memset(s->sum,0,sizeof(s->sum));
+    size_t hop=s->hop, bins=hop+1;
+    memset(s->block+hop,0,hop*sizeof(R));
+    fft_forward_real(s->plan,s->block,s->history+s->head*bins);
+    memset(s->sum,0,bins*sizeof(*s->sum));
     size_t h=s->head;
     for (size_t p=0;p<s->partitions;p++) {
-        fft_bin *x=s->history+h*Bins,*kernel=s->kernels+p*Bins;
-        for (size_t k=0;k<Bins;k++) {
+        fft_bin *x=s->history+h*bins,*kernel=s->kernels+p*bins;
+        for (size_t k=0;k<bins;k++) {
             fft_bin product=fft_bin_product(x[k],kernel[k]);
             s->sum[k].real+=product.real;
             s->sum[k].imag+=product.imag;
@@ -226,37 +236,39 @@ static void finishBlock(struct fir_stream *s) {
         h=h ? h-1 : s->partitions-1;
     }
     fft_inverse_real(s->plan,s->sum,s->block);
-    for (size_t i=0;i<Hop;i++) {
+    for (size_t i=0;i<hop;i++) {
         s->ready[i]=s->block[i]+s->tail[i];
-        s->tail[i]=s->block[Hop+i];
+        s->tail[i]=s->block[hop+i];
     }
     s->head=(s->head+1)%s->partitions;
 }
 
 void fir_process(struct fir_stream *s,const float *input,float *output,size_t frames,bool enabled,double bypassMultiplier) {
     if (!frames) return;
+    size_t hop=s->hop;
+    double wetStep=1.0/hop;
     double target=fmin(1,s->bypassGain*bypassMultiplier);
     if (!s->started) s->currentDryGain=target;
-    size_t ramp=frames<Hop ? frames : Hop;
+    size_t ramp=frames<hop ? frames : hop;
     double step=(target-s->currentDryGain)/ramp;
     if (!s->started) { s->wet=enabled ? 1 : 0; s->started=true; }
     for (size_t i=0;i<frames;i++) {
         R x={input[2*i],input[2*i+1]};
         s->block[s->offset]=x;
-        s->wet=enabled ? fmin(1,s->wet+1./Hop) : fmax(0,s->wet-1./Hop);
+        s->wet=enabled ? fmin(1,s->wet+wetStep) : fmax(0,s->wet-wetStep);
         // The bypass tap follows each channel’s peak and uses a shared stereo gain.
         s->dryHistory[s->dryIndex]=x;
         if (i+1==ramp) s->currentDryGain=target;
         else if (i<ramp) s->currentDryGain+=step;
         R dry;
         for(int ch=0;ch<2;ch++) {
-            size_t delay=Hop+s->peak[ch];
+            size_t delay=hop+s->peak[ch];
             size_t index=s->dryIndex>=delay ? s->dryIndex-delay : s->dryLength-delay+s->dryIndex;
             dry[ch]=s->dryHistory[index][ch]*s->currentDryGain;
         }
         if (++s->dryIndex==s->dryLength) s->dryIndex=0;
         R y=dry+(s->ready[s->offset]-dry)*s->wet;
         output[2*i]=y[0]; output[2*i+1]=y[1];
-        if (++s->offset==Hop) { finishBlock(s); s->offset=0; }
+        if (++s->offset==hop) { finishBlock(s); s->offset=0; }
     }
 }

@@ -121,6 +121,25 @@ static void checkReferenceBand(void) {
     fir_destroy(s);
 }
 
+static void checkPlaybackHop(double rate, size_t hop) {
+    float64x2_t tap={1,1};
+    struct fir_stream *s=fir_create(&tap,1,48000,rate);
+    assert(s);
+    const struct fir_plot *p=fir_plot_data(s);
+    assert(fir_warmup_frames(s)==p->prepared_taps-1+hop);
+    size_t expected=hop+(size_t)llround(p->peak_ms[0]*rate/1000);
+    float samples[2*173]={1,1};
+    for (size_t frame=0;frame<=expected+173;frame+=173) {
+        fir_process(s,samples,samples,173,false,1);
+        for (size_t j=0;j<173;j++) {
+            double want=frame+j==expected ? fmin(1,pow(10,p->bypass_db/20)) : 0;
+            assert(fabs(samples[2*j]-want)<1e-6 && fabs(samples[2*j+1]-want)<1e-6);
+            samples[2*j]=samples[2*j+1]=0;
+        }
+    }
+    fir_destroy(s);
+}
+
 int main(void) {
     float64x2_t boosted={2,2};
     struct fir_stream *capped=fir_create(&boosted,1,48000,48000);
@@ -129,6 +148,9 @@ int main(void) {
     fir_process(capped,impulse,impulse,513,false,2);
     assert(impulse[1024]==1 && impulse[1025]==1);
     fir_destroy(capped);
+    checkPlaybackHop(48000,512); checkPlaybackHop(88200,1024);
+    checkPlaybackHop(176400,2048); checkPlaybackHop(192000,2048);
+    checkPlaybackHop(384000,4096);
     checkReferenceBand();
     checkUpsamplingTransition(44100, 88200, 21025);
     checkUpsamplingTransition(48000, 96000, 22000);
