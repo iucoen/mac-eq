@@ -120,6 +120,8 @@ ParseFilterType(const char *str)
   check_type(HIGH_PASS, "HP");
   check_type(LOW_SHELF, "LS");
   check_type(HIGH_SHELF, "HS");
+  if (strcasecmp(str, "LSC") == 0) return LOW_SHELF;
+  if (strcasecmp(str, "HSC") == 0) return HIGH_SHELF;
 #undef check_type
 
   return 0;

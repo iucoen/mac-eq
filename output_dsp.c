@@ -4,14 +4,18 @@
 #include <string.h>
 
 // Each side owns one slot. Atomic exchange transfers the third slot.
-static struct EqualizerPreset slots[3];
+static struct {
+    struct EqualizerPreset preset;
+    bool enabled;
+} slots[3];
 static unsigned writer = 0, reader = 1;
 enum { DIRTY = 4 };
 static atomic_uint middle = 2;
 
-void parametric_eq_publish(const struct EqualizerPreset *preset)
+void parametric_eq_publish(const struct EqualizerPreset *preset, bool enabled)
 {
-    slots[writer] = *preset;
+    slots[writer].preset = *preset;
+    slots[writer].enabled = enabled;
     writer = atomic_exchange_explicit(&middle, writer | DIRTY, memory_order_acq_rel) & 3;
 }
 
@@ -50,7 +54,7 @@ void parametric_eq_process(const float *input, float *output, size_t frames, dou
     int changed = (!fade || rate != sample_rate) && (atomic_load(&middle) & DIRTY);
     if (changed) reader = atomic_exchange_explicit(&middle, reader, memory_order_acq_rel) & 3;
     if (changed || rate != sample_rate) {
-        struct EqualizerPreset p = slots[reader];
+        struct EqualizerPreset p = slots[reader].preset;
         unsigned rampFrames=(unsigned)fmax(1,sample_rate*.005);
         size_t bandBytes=p.num_filters*sizeof(*activeBands);
         if (rate!=sample_rate || current.count!=p.num_filters ||
@@ -85,7 +89,7 @@ void parametric_eq_process(const float *input, float *output, size_t frames, dou
             preampGain+=preampStep;
             if (!--preampRamp) preampGain=preampTarget;
         }
-        y *= preampGain;
+        y = (slots[reader].enabled ? y : x) * preampGain;
         output[2*i] = y[0];
         output[2*i+1] = y[1];
     }

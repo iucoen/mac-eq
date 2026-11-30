@@ -1,5 +1,6 @@
 #pragma once
 #include <stddef.h>
+#include <stdbool.h>
 
 // Stereo Float32, interleaved L,R. Buffers are distinct and valid for this call.
 // frames can vary. Write 2 * frames floats. Keep history across calls.
@@ -10,7 +11,7 @@ void parametric_eq_process(const float *input, float *output, size_t frames, dou
 #include "eq.h"
 // One publisher (UI thread), one audio callback. Latest complete preset wins.
 void parametric_eq_reset(void);
-void parametric_eq_publish(const struct EqualizerPreset *preset);
+void parametric_eq_publish(const struct EqualizerPreset *preset, bool enabled);
 // Call only after the previous audio callback has stopped.
 void output_dsp_reset(void);
 

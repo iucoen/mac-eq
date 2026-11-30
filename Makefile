@@ -2,6 +2,7 @@ CC = xcrun clang
 CFLAGS = -O2 -Wall -Wextra -Werror -mmacosx-version-min=14.2
 DSP = output_dsp.c eq.c
 HEADERS = output_dsp.h eq.h audio_common.h dac_settings.h
+CODESIGN_IDENTITY ?= -
 APP = mac-eq.app/Contents
 
 all: $(APP)/MacOS/mac-eq
@@ -9,8 +10,8 @@ all: $(APP)/MacOS/mac-eq
 $(APP)/MacOS/mac-eq: App.m WaveIR.m WaveIR.h fir.h fir.o fft-convolute.o fft-real.o ResponseView.m ResponseView.h route.m route.h $(DSP) $(HEADERS) Info.plist
 	mkdir -p $(APP)/MacOS
 	cp Info.plist $(APP)/Info.plist
-	$(CC) $(CFLAGS) -fobjc-arc App.m WaveIR.m fir.o fft-convolute.o fft-real.o ResponseView.m route.m $(DSP) -framework UniformTypeIdentifiers -framework AudioToolbox -framework Cocoa -framework ApplicationServices -framework CoreAudio -o $@
-	codesign --force --sign - mac-eq.app
+	$(CC) $(CFLAGS) -fobjc-arc App.m WaveIR.m fir.o fft-convolute.o fft-real.o ResponseView.m route.m $(DSP) -framework UniformTypeIdentifiers -framework AudioToolbox -framework Cocoa -framework Security -framework ApplicationServices -framework CoreAudio -o $@
+	codesign --force --sign "$(CODESIGN_IDENTITY)" mac-eq.app
 
 fft-real.o fft-convolute.o: CFLAGS += -Wno-missing-field-initializers -ffast-math
 fft_resample_test fft_convolute_test: fft-convolute.o fft-real.o
