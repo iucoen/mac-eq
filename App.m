@@ -137,6 +137,7 @@ static BOOL readNumber(NSTextField *field,double *value) {
     struct EqualizerFilterParameter bands[Bands];
     BOOL active[Bands], busy;
     float preamp;
+    BOOL useImpulseReference;
     Route *route;
     NSNumber *selected;
     NSDictionary *devices;
@@ -725,7 +726,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     }
     return @{@"bands":rows, @"preamp":@(preamp)};
 }
-- (BOOL)applySnapshot:(NSDictionary *)snapshot {
+- (BOOL)applySnapshot:(NSDictionary *)snapshot loadPreamp:(BOOL)loadPreamp {
     if (![snapshot isKindOfClass:NSDictionary.class]) return NO;
     NSArray *rows=snapshot[@"bands"];
     if (![rows isKindOfClass:NSArray.class] || rows.count!=Bands ||
@@ -751,7 +752,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     memcpy(bands,decoded,sizeof(bands));
     memcpy(active,switches,sizeof(active));
     parametricConfigured=YES;
-    preamp=gainStepDB(level);
+    if (loadPreamp) preamp=gainStepDB(level);
     [self refreshEditor]; [self publish];
     return YES;
 }
@@ -835,7 +836,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
             [self prepareConvolution:YES url:nil preset:name];
         return;
     }
-    if (![self applySnapshot:library[[self presetNamespace]][name]]) {
+    if (![self applySnapshot:library[[self presetNamespace]][name] loadPreamp:YES]) {
         [self refreshPresetMenu];
         [self showPresetError:@"This preset contains invalid EQ settings."];
         return;
@@ -959,7 +960,8 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     NSData *data=firPlots.plot;
     if (data.length!=sizeof(struct fir_plot)) return;
     const struct fir_plot *p=data.bytes;
-    bypassTrimDB=bypassSlider.doubleValue-p->bypass_db;
+    preamp=bypassSlider.doubleValue;
+    bypassTrimDB=preamp-p->bypass_db;
     firPlots.bypassTrimDB=bypassTrimDB;
     [route setBypassTrimDB:bypassTrimDB];
 }
@@ -980,9 +982,13 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         return;
     }
     const struct fir_plot *p=data.bytes;
-    bypassSlider.minValue=fmin(-24,floor(fmin(0,p->bypass_db)*10)/10-12);
+    if (useImpulseReference) {
+        preamp=gainStepDB(p->bypass_db);
+        useImpulseReference=NO;
+    }
+    bypassSlider.minValue=fmin(preamp,fmin(-24,floor(fmin(0,p->bypass_db)*10)/10-12));
     bypassSlider.maxValue=0;
-    bypassSlider.doubleValue=fmin(0,fmax(bypassSlider.minValue,p->bypass_db+bypassTrimDB));
+    bypassSlider.doubleValue=preamp;
     [self adjustBypass:bypassSlider];
     tapInfo.stringValue=[NSString stringWithFormat:@"Source: %zu taps at %g kHz   →   Prepared: %zu taps at %g kHz",
                          p->source_taps,p->source_rate/1000,p->prepared_taps,p->rate/1000];
@@ -995,7 +1001,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     [mode selectItemAtIndex:convolutionMode ? ConvolutionIndex : (fixedBand ? FixedBandIndex : ParametricIndex)];
 }
 - (BOOL)selectBiquadEditor:(BOOL)fixed snapshot:(NSDictionary *)snapshot {
-    if (fixed==fixedBand) return snapshot ? [self applySnapshot:snapshot] : YES;
+    if (fixed==fixedBand) return snapshot ? [self applySnapshot:snapshot loadPreamp:YES] : YES;
     if ([window.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)window.firstResponder isFieldEditor])
         [window makeFirstResponder:nil];
     NSString *oldKey=fixedBand ? @"fixed" : @"parametric";
@@ -1006,7 +1012,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     fixedBand=fixed;
     NSDictionary *draft=snapshot ?: biquadDrafts[newKey][@"settings"];
     if (draft) {
-        if (![self applySnapshot:draft]) { fixedBand=!fixed; return NO; }
+        if (![self applySnapshot:draft loadPreamp:snapshot!=nil]) { fixedBand=!fixed; return NO; }
         parametricConfigured=snapshot!=nil || [biquadDrafts[newKey][@"configured"] boolValue];
     } else {
         for (int i=0;i<Bands;i++) {
@@ -1041,14 +1047,11 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     if ([window.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)window.firstResponder isFieldEditor])
         [window makeFirstResponder:nil];
     BOOL inheritLevel=convolutionMode && !wantsFIR && !parametricConfigured && !parametricName;
-    NSData *prepared=route.impulsePlot;
-    const struct fir_plot *plot=prepared.length==sizeof(struct fir_plot) ? prepared.bytes : NULL;
-    float inheritedPreamp=plot ? fmin(0,plot->bypass_db+bypassTrimDB) : fmin(0,preamp);
     BOOL enteringEmpty=wantsFIR && !convolutionMode && !cached && !url && !name;
     if (inheritLevel || enteringEmpty) {
         // Stage the incoming path before the callback can start its crossfade.
         struct EqualizerPreset bypass=response.preset;
-        bypass.preamp=enteringEmpty ? fmin(0,preamp) : inheritedPreamp;
+        bypass.preamp=preamp;
         parametric_eq_publish(&bypass,false);
     }
     if (wantsFIR) [route setEQEnabled:eqEnabled.state==NSControlStateValueOn];
@@ -1082,10 +1085,10 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
                     self->restoreParametricEnable=NO;
                 }
                 if (inheritLevel) {
-                    self->preamp=gainStepDB(inheritedPreamp);
                     self->eqEnabled.state=NSControlStateValueOff;
-                    [self refreshEditor];
                 }
+                if (!wantsFIR) [self refreshEditor];
+                self->useImpulseReference=wantsFIR && (entry || url);
                 if (candidate) self->lastImpulse=candidate;
                 if (entry) self->impulseTitle=[entry[@"filename"] isKindOfClass:NSString.class] ? entry[@"filename"] : name;
                 if (url) self->impulseTitle=url.lastPathComponent;
