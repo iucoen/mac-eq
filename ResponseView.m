@@ -67,7 +67,7 @@ static NSRect frequencyPlot(NSRect bounds) {
                 NSMakePoint(x,plot.origin.y-16),.5);
     }
     [NSColor.separatorColor setStroke]; grid.lineWidth=.6; [grid stroke];
-    caption(@"Parametric EQ response · Gain (dB)",NSMakePoint(plot.origin.x,NSMaxY(plot)+6),0);
+    caption(_fixedBand ? @"Fixed Band EQ response · Gain (dB)" : @"Parametric EQ response · Gain (dB)",NSMakePoint(plot.origin.x,NSMaxY(plot)+6),0);
     caption(@"Frequency (Hz)",NSMakePoint(NSMidX(plot),0),.5);
     [NSGraphicsContext saveGraphicsState];
     NSRectClip(plot);

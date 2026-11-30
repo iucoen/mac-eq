@@ -5,6 +5,7 @@
 enum { FrequencyPanelHeight = 220 };
 
 @interface ResponseView : NSView
+@property(nonatomic) BOOL fixedBand;
 @property(nonatomic) double sampleRate;
 @property(nonatomic) struct EqualizerPreset preset;
 @end

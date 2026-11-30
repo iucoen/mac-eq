@@ -10,7 +10,25 @@
 #include <math.h>
 
 enum { Bands = 10 };
+typedef NS_ENUM(NSInteger, EQModeIndex) { FixedBandIndex, ParametricIndex, ConvolutionIndex };
 static const unsigned frequencies[Bands] = {31,63,125,250,500,1000,2000,4000,8000,16000};
+static const unsigned fixedFrequencies[Bands]={31,62,125,250,500,1000,2000,4000,8000,16000};
+
+// Normalize incoming rows to slider order, rejecting missing or duplicate bands.
+static BOOL fixedBandRows(struct EqualizerFilterParameter *rows, int count) {
+    if (count!=Bands) return NO;
+    struct EqualizerFilterParameter ordered[Bands]={0};
+    for (int i=0;i<count;i++) {
+        struct EqualizerFilterParameter band=rows[i];
+        int j=0;
+        while (j<Bands && fixedFrequencies[j]!=band.fc) j++;
+        if (j==Bands || ordered[j].fc || band.type!=PEAKING || band.q!=1.41f ||
+            !isfinite(band.gain) || fabs(band.gain)>12) return NO;
+        ordered[j]=band;
+    }
+    memcpy(rows,ordered,sizeof(ordered));
+    return YES;
+}
 static NSData *currentBuildHash(void) {
     SecCodeRef code=NULL;
     if (SecCodeCopySelf(kSecCSDefaultFlags,&code)!=errSecSuccess) return nil;
@@ -94,7 +112,12 @@ static BOOL readNumber(NSTextField *field,double *value) {
     WaveIR *lastImpulse;
     NSString *impulseTitle, *parametricName, *convolutionName;
     BOOL parametricConfigured, restoreParametricEnable, previousParametricEnable;
-    BOOL convolutionMode;
+    BOOL convolutionMode, fixedBand;
+    NSView *fixedEditor;
+    NSMutableArray<NSView *> *bandTable;
+    NSSlider *fixedSliders[Bands];
+    NSTextField *fixedValues[Bands];
+    NSMutableDictionary *biquadDrafts, *biquadNames;
     NSPopUpButton *presetMenu;
     NSDictionary *library;
     NSURL *libraryURL;
@@ -300,7 +323,12 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     if (fir) {
         if (!convolutionMode || ![currentPreset isEqual:name])
             [self prepareConvolution:YES url:nil preset:name];
-    } else if ([self applySnapshot:library[@"parametric"][name]]) {
+    } else {
+        BOOL fixed=[profile[@"mode"] isEqual:@"fixed"];
+        if (![self selectBiquadEditor:fixed snapshot:library[profile[@"mode"]][name]]) {
+            [self showPresetError:@"This preset contains invalid EQ settings."];
+            return;
+        }
         if (convolutionMode) {
             parametricName=name;
             [self prepareConvolution:NO url:nil preset:nil];
@@ -309,7 +337,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
             [self rememberPreset];
             [self refreshPresetMenu];
         }
-    } else [self showPresetError:@"This preset contains invalid EQ settings."];
+    }
 }
 - (void)menuWillOpen:(NSMenu *)menu {
     statusMenuOpen=YES;
@@ -352,7 +380,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         NSString *group=profile[@"mode"], *name=profile[@"name"];
         if (!library[group][name]) continue;
         hasRecent=YES;
-        NSString *kind=[group isEqual:@"convolution"] ? @"Convolution" : @"Parametric";
+        NSString *kind=[group isEqual:@"convolution"] ? @"Convolution" : ([group isEqual:@"fixed"] ? @"Fixed Band" : @"Parametric");
         NSMenuItem *item=[menu addItemWithTitle:[NSString stringWithFormat:@"%@ · %@",name,kind]
                                          action:@selector(selectRecent:) keyEquivalent:@""];
         item.target=self;
@@ -439,6 +467,10 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
 }
 - (void)refreshEditor {
     [self layoutBandRows];
+    for (int i=0;fixedBand && i<Bands;i++) {
+        fixedSliders[i].doubleValue=bands[i].gain;
+        fixedValues[i].stringValue=[NSString stringWithFormat:@"%+.1f",bands[i].gain];
+    }
     for (int i=0;i<Bands;i++) {
         enabled[i].state = active[i];
         enabled[i].accessibilityLabel = [NSString stringWithFormat:@"Enable %u Hz band",bands[i].fc];
@@ -529,7 +561,12 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
 }
 - (void)controlTextDidEndEditing:(NSNotification *)note { [self commit:note.object]; }
 - (void)slide:(NSSlider *)sender {
-    if (sender == preampSlider) {
+    if (fixedBand && sender!=preampSlider) {
+        NSInteger i=sender.tag;
+        bands[i].gain=round(sender.doubleValue*10)/10;
+        sender.doubleValue=bands[i].gain;
+        fixedValues[i].stringValue=[NSString stringWithFormat:@"%+.1f",bands[i].gain];
+    } else if (sender == preampSlider) {
         preamp=gainStepDB(sender.doubleValue);
         sender.doubleValue=preamp;
         preampField.stringValue=[NSString stringWithFormat:@"%.1f",preamp];
@@ -677,6 +714,9 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         NSDictionary *impulse=[lastImpulse snapshot];
         return impulse ? @{@"impulse":impulse, @"filename":impulseTitle ?: @""} : nil;
     }
+    return [self biquadSnapshot];
+}
+- (NSDictionary *)biquadSnapshot {
     NSMutableArray *rows=[NSMutableArray arrayWithCapacity:Bands];
     for (int i=0;i<Bands;i++) {
         struct EqualizerFilterParameter p=bands[i];
@@ -704,6 +744,10 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         if (!valid(decoded[i])) return NO;
         switches[i]=[row[@"enabled"] boolValue];
     }
+    if (fixedBand) {
+        for (int i=0;i<Bands;i++) if (!switches[i]) return NO;
+        if (!fixedBandRows(decoded,Bands)) return NO;
+    }
     memcpy(bands,decoded,sizeof(bands));
     memcpy(active,switches,sizeof(active));
     parametricConfigured=YES;
@@ -712,7 +756,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     return YES;
 }
 - (NSString *)presetNamespace {
-    return convolutionMode ? @"convolution" : @"parametric";
+    return convolutionMode ? @"convolution" : (fixedBand ? @"fixed" : @"parametric");
 }
 - (void)rememberPreset {
     NSDictionary *profile=@{@"mode":[self presetNamespace], @"name":currentPreset};
@@ -776,8 +820,11 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         fir=[selection[@"mode"] isEqual:@"convolution"];
     }
     if (last && fir && library[@"convolution"][last]) [self prepareConvolution:YES url:nil preset:last];
-    else if (last && !fir && [self applySnapshot:library[@"parametric"][last]]) {
-        currentPreset=last; [self rememberPreset];
+    else if (last && !fir) {
+        BOOL fixed=[selection isKindOfClass:NSDictionary.class] && [selection[@"mode"] isEqual:@"fixed"];
+        if ([self selectBiquadEditor:fixed snapshot:library[fixed ? @"fixed" : @"parametric"][last]]) {
+            currentPreset=last; [self rememberPreset];
+        }
     }
     [self refreshPresetMenu];
 }
@@ -788,7 +835,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
             [self prepareConvolution:YES url:nil preset:name];
         return;
     }
-    if (![self applySnapshot:library[@"parametric"][name]]) {
+    if (![self applySnapshot:library[[self presetNamespace]][name]]) {
         [self refreshPresetMenu];
         [self showPresetError:@"This preset contains invalid EQ settings."];
         return;
@@ -809,7 +856,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         return NO;
     }
     NSString *modeKey=[self presetNamespace];
-    NSMutableDictionary *group=[library[modeKey] mutableCopy];
+    NSMutableDictionary *group=[library[modeKey] mutableCopy] ?: [NSMutableDictionary dictionary];
     group[name]=snapshot;
     next[modeKey]=group;
     NSData *data=[NSPropertyListSerialization dataWithPropertyList:next format:NSPropertyListBinaryFormat_v1_0 options:0 error:error];
@@ -858,7 +905,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         return;
     }
     NSAlert *dialog=[NSAlert new];
-    dialog.messageText=@"Load Parametric EQ";
+    dialog.messageText=fixedBand ? @"Load Fixed Band EQ" : @"Load Parametric EQ";
     dialog.informativeText=@"Paste your preset text below.";
     [dialog addButtonWithTitle:@"Load"];
     [dialog addButtonWithTitle:@"Choose File…"];
@@ -891,6 +938,10 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         BOOL hasCommand=[text.string rangeOfString:@"(?im)^\\s*(preamp|filter)\\b" options:NSRegularExpressionSearch].location!=NSNotFound;
         ok=ok && hasCommand && p.num_filters<=Bands && isfinite(p.preamp) && fabs(p.preamp)<=120;
         for (int i=0;ok && i<p.num_filters;i++) ok=valid(p.filters[i]);
+        if (fixedBand && (!ok || !fixedBandRows(p.filters,p.num_filters))) {
+            dialog.informativeText=@"Use one ON PK filter per displayed frequency, Q 1.41, and gains from −12 to +12 dB.";
+            continue;
+        }
         if (!ok) { dialog.informativeText=@"Check the preset syntax and values. Up to 10 filters are supported."; continue; }
         currentPreset=nil;
         [self refreshPresetMenu];
@@ -936,8 +987,52 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     tapInfo.stringValue=[NSString stringWithFormat:@"Source: %zu taps at %g kHz   →   Prepared: %zu taps at %g kHz",
                          p->source_taps,p->source_rate/1000,p->prepared_taps,p->rate/1000];
 }
+- (void)updateEditorVisibility {
+    for (NSView *control in editorControls) control.hidden=convolutionMode;
+    for (NSView *control in bandTable) control.hidden=convolutionMode || fixedBand;
+    fixedEditor.hidden=convolutionMode || !fixedBand;
+    response.fixedBand=fixedBand;
+    [mode selectItemAtIndex:convolutionMode ? ConvolutionIndex : (fixedBand ? FixedBandIndex : ParametricIndex)];
+}
+- (BOOL)selectBiquadEditor:(BOOL)fixed snapshot:(NSDictionary *)snapshot {
+    if (fixed==fixedBand) return snapshot ? [self applySnapshot:snapshot] : YES;
+    if ([window.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)window.firstResponder isFieldEditor])
+        [window makeFirstResponder:nil];
+    NSString *oldKey=fixedBand ? @"fixed" : @"parametric";
+    NSString *newKey=fixed ? @"fixed" : @"parametric";
+    NSDictionary *oldDraft=[self biquadSnapshot];
+    NSString *oldName=convolutionMode ? parametricName : currentPreset;
+    BOOL configured=parametricConfigured;
+    fixedBand=fixed;
+    NSDictionary *draft=snapshot ?: biquadDrafts[newKey][@"settings"];
+    if (draft) {
+        if (![self applySnapshot:draft]) { fixedBand=!fixed; return NO; }
+        parametricConfigured=snapshot!=nil || [biquadDrafts[newKey][@"configured"] boolValue];
+    } else {
+        for (int i=0;i<Bands;i++) {
+            bands[i]=(struct EqualizerFilterParameter){PEAKING,fixedFrequencies[i],0,1.41f};
+            active[i]=YES;
+        }
+        parametricConfigured=NO;
+        [self refreshEditor]; [self publish];
+    }
+    biquadDrafts[oldKey]=@{@"settings":oldDraft,@"configured":@(configured)};
+    biquadNames[oldKey]=oldName;
+    parametricName=biquadNames[newKey];
+    if (!convolutionMode) {
+        currentPreset=parametricName;
+        if (currentPreset && !snapshot) [self rememberPreset];
+    }
+    [self updateEditorVisibility]; [self refreshPresetMenu];
+    return YES;
+}
 - (void)changeImpulse:(id)sender {
-    BOOL wantsFIR=mode.indexOfSelectedItem==1;
+    NSInteger index=mode.indexOfSelectedItem;
+    BOOL wantsFIR=index==ConvolutionIndex;
+    if (!wantsFIR) {
+        [self selectBiquadEditor:index==FixedBandIndex snapshot:nil];
+        if (!convolutionMode) return;
+    }
     [self prepareConvolution:wantsFIR url:nil preset:nil];
 }
 - (void)prepareConvolution:(BOOL)wantsFIR url:(NSURL *)url preset:(NSString *)name {
@@ -959,7 +1054,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     if (wantsFIR) [route setEQEnabled:eqEnabled.state==NSControlStateValueOn];
     eqEnabled.enabled=bypassValue.enabled=bypassSlider.enabled=NO;
     mode.enabled=load.enabled=save.enabled=presetMenu.enabled=NO;
-    [mode selectItemAtIndex:convolutionMode ? 1 : 0];
+    [mode selectItemAtIndex:convolutionMode ? ConvolutionIndex : (fixedBand ? FixedBandIndex : ParametricIndex)];
     dispatch_async(audioQueue,^{
         WaveIR *candidate=nil;
         NSString *error=nil;
@@ -999,12 +1094,12 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
                 NSDictionary *selectedEntry=selectedName ? self->library[[self presetNamespace]][selectedName] : nil;
                 if (!selectedEntry || (selectedEntry[@"impulse"]!=nil)!=wantsFIR) self->currentPreset=nil;
                 if (self->currentPreset) [self rememberPreset];
-                for (NSView *control in self->editorControls) control.hidden=wantsFIR;
+                [self updateEditorVisibility];
                 [self refreshImpulsePlot];
                 self->firPlots.hidden=!wantsFIR;
                 [self publish];
             }
-            [self->mode selectItemAtIndex:self->convolutionMode ? 1 : 0];
+            [self updateEditorVisibility];
             [self refreshPresetMenu];
             if (error) [self showPresetError:error];
         });
@@ -1075,9 +1170,12 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     eqEnabled.state=NSControlStateValueOn;
     eqEnabled.toolTip=@"Bypass the selected EQ mode. Preamp gain stays active.";
     [v addSubview:eqEnabled];
+    biquadDrafts=[NSMutableDictionary dictionary];
+    biquadNames=[NSMutableDictionary dictionary];
+    bandTable=[NSMutableArray array];
     int columns[]={20,75,211,311,440};
     NSArray *headers=@[@"Band",@"Filter",@"Hz",@"Q",@"Gain (dB)"];
-    for (int i=0;i<5;i++) [editorControls addObject:label(v,headers[i],NSMakeRect(columns[i],402,105,20))];
+    for (int i=0;i<5;i++) [bandTable addObject:label(v,headers[i],NSMakeRect(columns[i],402,105,20))];
     for (int i=0;i<Bands;i++) {
         int y=367-i*34;
         bands[i]=(struct EqualizerFilterParameter){PEAKING,frequencies[i],0,1}; active[i]=YES;
@@ -1089,8 +1187,28 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         q[i]=number(v,NSMakeRect(302,y,66,24),self);
         gain[i]=slider(v,NSMakeRect(389,y,157,24),self);
         db[i]=number(v,NSMakeRect(554,y,76,24),self);
-        for (NSControl *c in @[enabled[i],type[i],hz[i],q[i],gain[i],db[i]]) { c.tag=i; [editorControls addObject:c]; }
+        for (NSControl *c in @[enabled[i],type[i],hz[i],q[i],gain[i],db[i]]) { c.tag=i; [bandTable addObject:c]; }
         hz[i].delegate=q[i].delegate=db[i].delegate=self;
+    }
+    fixedEditor=[[NSView alloc] initWithFrame:NSMakeRect(20,80,610,320)];
+    [v addSubview:fixedEditor]; fixedEditor.hidden=YES;
+    for (int tick=-12;tick<=12;tick+=3) {
+        CGFloat y=48+(tick+12)*10;
+        NSBox *line=[[NSBox alloc] initWithFrame:NSMakeRect(52,y,552,1)];
+        line.boxType=NSBoxSeparator; [fixedEditor addSubview:line];
+        if (tick%12==0) label(fixedEditor,[NSString stringWithFormat:@"%d dB",tick],NSMakeRect(0,y-9,50,20));
+    }
+    for (int i=0;i<Bands;i++) {
+        CGFloat x=76+i*56;
+        NSSlider *control=slider(fixedEditor,NSMakeRect(x-12,39,24,258),self);
+        control.vertical=YES; control.minValue=-12; control.maxValue=12; control.tag=i;
+        control.accessibilityLabel=[NSString stringWithFormat:@"%u Hz gain",fixedFrequencies[i]];
+        fixedSliders[i]=control;
+        NSString *frequency=fixedFrequencies[i]>=1000 ? [NSString stringWithFormat:@"%uK",fixedFrequencies[i]/1000]
+                                                     : [NSString stringWithFormat:@"%u",fixedFrequencies[i]];
+        label(fixedEditor,frequency,NSMakeRect(x-25,13,50,20)).alignment=NSTextAlignmentCenter;
+        fixedValues[i]=label(fixedEditor,@"0.0",NSMakeRect(x-25,299,50,19));
+        fixedValues[i].alignment=NSTextAlignmentCenter;
     }
     status=label(v,@"Starting audio…",NSMakeRect(20,10,610,42));
     status.maximumNumberOfLines=2;
@@ -1105,7 +1223,8 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     firPlots.hidden=YES; [v addSubview:firPlots];
     label(v,@"EQ mode",NSMakeRect(20,708,60,22));
     mode=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(80,705,128,28)];
-    [mode addItemsWithTitles:@[@"Parametric",@"Convolution"]];
+    [mode addItemsWithTitles:@[@"Fixed Band",@"Parametric",@"Convolution"]];
+    [mode selectItemAtIndex:ParametricIndex];
     mode.target=self; mode.action=@selector(changeImpulse:); [v addSubview:mode];
     bypassLabel=label(v,@"Bypass (dB)",NSMakeRect(20,665,110,24));
     bypassSlider=[NSSlider sliderWithValue:0 minValue:-12 maxValue:0 target:self action:@selector(adjustBypass:)];
