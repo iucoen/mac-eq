@@ -1,4 +1,6 @@
 #pragma once
+#include <stdbool.h>
+#include <stdio.h>
 
 typedef double v2d __attribute__((vector_size(sizeof(double) * 2)));
 
@@ -56,4 +58,4 @@ struct EqualizerPreset {
 void EqualizerLoadFilters(const struct EqualizerPreset *preset,
                           unsigned sample_rate,
                           struct BiQuadIIRFilter *filters);
-int EqualizerLoadPreset(struct EqualizerPreset *preset, FILE *inf);
+int EqualizerLoadPreset(struct EqualizerPreset *preset, FILE *inf, bool enabled[MAX_EQ_FILTERS]);

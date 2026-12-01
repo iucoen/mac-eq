@@ -7,11 +7,13 @@ APP = mac-eq.app/Contents
 
 all: $(APP)/MacOS/mac-eq
 
-$(APP)/MacOS/mac-eq: App.m WaveIR.m WaveIR.h fir.h fir.o fft-convolute.o fft-real.o ResponseView.m ResponseView.h route.m route.h $(DSP) $(HEADERS) Info.plist
-	mkdir -p $(APP)/MacOS
+$(APP)/MacOS/mac-eq: App.m WaveIR.m WaveIR.h fir.h fir.o fft-convolute.o fft-real.o ResponseView.m ResponseView.h route.m route.h $(DSP) $(HEADERS) Info.plist AppIcon.icns
+	mkdir -p $(APP)/MacOS $(APP)/Resources
+	cp AppIcon.icns $(APP)/Resources/
 	cp Info.plist $(APP)/Info.plist
 	$(CC) $(CFLAGS) -fobjc-arc App.m WaveIR.m fir.o fft-convolute.o fft-real.o ResponseView.m route.m $(DSP) -framework UniformTypeIdentifiers -framework AudioToolbox -framework Cocoa -framework Security -framework ApplicationServices -framework CoreAudio -o $@
 	codesign --force --sign "$(CODESIGN_IDENTITY)" mac-eq.app
+	touch mac-eq.app
 
 fft-real.o fft-convolute.o: CFLAGS += -Wno-missing-field-initializers -ffast-math
 fft_resample_test fft_convolute_test: fft-convolute.o fft-real.o

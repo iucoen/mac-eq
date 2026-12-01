@@ -14,6 +14,9 @@
 - (double)start:(AudioObjectID)device;
 - (double)start:(AudioObjectID)device volumeOverride:(NSNumber *)gain;
 - (double)start:(AudioObjectID)device volumeOverride:(NSNumber *)gain rate:(double)rate;
+- (BOOL)hasHardwareVolume;
+- (void)setVolumePosition:(double)position;
+- (double)volumeDecibelsAtPosition:(double)position;
 - (double)runningRate;
 @property (nonatomic,copy,readonly) NSArray<NSValue *> *rateRanges;
 - (void)stopPlayback;

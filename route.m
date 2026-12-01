@@ -194,6 +194,47 @@ static void disposeSwaps(FIRSwap *swap) {
 - (double)start:(AudioObjectID)device volumeOverride:(NSNumber *)override {
     return [self start:device volumeOverride:override rate:0];
 }
+// Position zero is mute. Software positions 1/16 through 16/16 span -30 to 0 dB.
+- (BOOL)hasHardwareVolume { return settings.saved!=0; }
+- (double)volumeDecibelsAtPosition:(double)position {
+    if (!settings.saved) return fmax(-30,32*(position-1));
+    for (unsigned i=0;i<settings.saved;i++) {
+        if (settings.balance[i]!=1) continue;
+        AudioObjectPropertyAddress a={kAudioDevicePropertyVolumeDecibels,kAudioDevicePropertyScopeOutput,settings.channels[i]};
+        Float32 db;
+        UInt32 bytes=sizeof(db);
+        if (!AudioObjectGetPropertyData(destination,&a,0,NULL,&bytes,&db) && !isnan(db)) return db;
+        a.mSelector=kAudioDevicePropertyVolumeScalarToDecibels;
+        db=position;
+        bytes=sizeof(db);
+        if (!AudioObjectGetPropertyData(destination,&a,0,NULL,&bytes,&db) && !isnan(db)) return db;
+    }
+    return NAN;
+}
+- (void)setVolumePosition:(double)position {
+    if (!settings.saved) {
+        output_dsp_set_volume(position>0 ? pow(10,[self volumeDecibelsAtPosition:position]/20) : 0);
+        return;
+    }
+    // Silence before muting, and only open the gate after all DAC writes succeed.
+    if (!position) output_dsp_set_volume(0);
+    @try {
+        for (unsigned i=0;i<settings.saved;i++) {
+            AudioObjectPropertyAddress a={kAudioDevicePropertyVolumeScalar,kAudioDevicePropertyScopeOutput,settings.channels[i]};
+            Float32 scalar=position*settings.balance[i];
+            check(AudioObjectSetPropertyData(destination,&a,0,NULL,sizeof(scalar),&scalar),@"Set DAC volume");
+        }
+        if (settings.hasMute) {
+            UInt32 muted=position==0;
+            AudioObjectPropertyAddress a={kAudioDevicePropertyMute,kAudioDevicePropertyScopeOutput,0};
+            check(AudioObjectSetPropertyData(destination,&a,0,NULL,sizeof(muted),&muted),@"Set DAC mute");
+        }
+        output_dsp_set_volume(position ? 1 : 0);
+    } @catch (NSException *e) {
+        output_dsp_set_volume(0);
+        @throw;
+    }
+}
 - (double)runningRate { return proc ? engine.rate : 0; }
 - (double)start:(AudioObjectID)device volumeOverride:(NSNumber *)override rate:(double)rate {
     if (![Route outputs][@(device)]) [NSException raise:@"AudioError" format:@"Choose a connected stereo USB DAC."];
@@ -209,8 +250,8 @@ static void disposeSwaps(FIRSwap *swap) {
         if (owner == -1) check(setProperty(device,kAudioDevicePropertyHogMode,sizeof(owner),&owner),@"Acquire DAC hog mode");
         destination = device;
         if (hogOwner(device)!=getpid()) [NSException raise:@"AudioError" format:@"Could not acquire exclusive access to the DAC."];
-        double gain=captureVolume(device,&settings);
-        if (override) gain=override.doubleValue;
+
+        double position=captureVolume(device,&settings);
         matchRate(device,requested);
         configureInt32(device,requested,&settings);
         NSData *data=physicalFormats(settings.stream);
@@ -250,11 +291,14 @@ static void disposeSwaps(FIRSwap *swap) {
         AudioStreamBasicDescription physical={0};
         check(get(settings.stream,kAudioStreamPropertyPhysicalFormat,kAudioObjectPropertyScopeGlobal,sizeof(physical),&physical),@"Verify DAC format");
         if (!isInt32Stereo(physical,requested)) [NSException raise:@"AudioError" format:@"DAC did not retain its 32-bit integer output format."];
-        output_dsp_set_volume(gain);
-        setFullVolume(device,&settings);
+        if (override) {
+            position=override.doubleValue;
+            [self setVolumePosition:position];
+        } else if (settings.saved) output_dsp_set_volume(position>0 ? 1 : 0);
+        else [self setVolumePosition:position];
         check(AudioDeviceStart(playback,proc),@"Start renderer");
         if (engine.fir) self.impulsePlot=[NSData dataWithBytes:fir_plot_data(engine.fir) length:sizeof(struct fir_plot)];
-        return gain;
+        return position;
     } @catch (NSException *e) {
         [self stopPlayback];
         @throw;

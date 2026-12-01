@@ -130,7 +130,7 @@ ParseFilterType(const char *str)
 static const char whitespace[] = " \t\r\n";
 
 static int
-ParseFilterParams(struct EqualizerFilterParameter *filter, char *params)
+ParseFilterParams(struct EqualizerFilterParameter *filter, char *params, bool *enabled)
 {
   char *token, *saveptr;
 
@@ -142,7 +142,8 @@ ParseFilterParams(struct EqualizerFilterParameter *filter, char *params)
 #define next_token() token = strtok_r(NULL, whitespace, &saveptr)
 #define skip_token(s) if (token && strcasecmp(token, s) == 0) next_token()
 
-  skip_token("ON");
+  *enabled = strcasecmp(token, "OFF") != 0;
+  if (!*enabled || strcasecmp(token, "ON") == 0) next_token();
 
   if (!token) return -1;
   filter->type = ParseFilterType(token);
@@ -183,7 +184,7 @@ ParseFilterParams(struct EqualizerFilterParameter *filter, char *params)
 }
 
 int
-EqualizerLoadPreset(struct EqualizerPreset *preset, FILE *inf)
+EqualizerLoadPreset(struct EqualizerPreset *preset, FILE *inf, bool enabled[MAX_EQ_FILTERS])
 {
   char *line = NULL;
   size_t line_size = 0;
@@ -206,7 +207,8 @@ EqualizerLoadPreset(struct EqualizerPreset *preset, FILE *inf)
     if (!cmd) continue;
     if (strcasecmp(cmd, "filter") == 0) {
       if (params && preset->num_filters < MAX_EQ_FILTERS) {
-        ret = ParseFilterParams(&preset->filters[preset->num_filters], params);
+        ret = ParseFilterParams(&preset->filters[preset->num_filters], params,
+                                &enabled[preset->num_filters]);
         if (ret) break;
         preset->num_filters++;
       } else {

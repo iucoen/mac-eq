@@ -5,6 +5,7 @@
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>14.2</string>
+<key>CFBundleIconFile</key><string>AppIcon.icns</string>
 <key>CFBundleName</key><string>mac-eq</string>
 <key>NSAudioCaptureUsageDescription</key><string>Process system playback through your local EQ filter.</string>
 </dict></plist>

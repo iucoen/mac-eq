@@ -15,9 +15,10 @@ static const unsigned frequencies[Bands] = {31,63,125,250,500,1000,2000,4000,800
 static const unsigned fixedFrequencies[Bands]={31,62,125,250,500,1000,2000,4000,8000,16000};
 
 // Normalize incoming rows to slider order, rejecting missing or duplicate bands.
-static BOOL fixedBandRows(struct EqualizerFilterParameter *rows, int count) {
+static BOOL fixedBandRows(struct EqualizerFilterParameter *rows, int count, bool *switches) {
     if (count!=Bands) return NO;
     struct EqualizerFilterParameter ordered[Bands]={0};
+    bool orderedSwitches[Bands]={0};
     for (int i=0;i<count;i++) {
         struct EqualizerFilterParameter band=rows[i];
         int j=0;
@@ -25,8 +26,10 @@ static BOOL fixedBandRows(struct EqualizerFilterParameter *rows, int count) {
         if (j==Bands || ordered[j].fc || band.type!=PEAKING || band.q!=1.41f ||
             !isfinite(band.gain) || fabs(band.gain)>12) return NO;
         ordered[j]=band;
+        if (switches) orderedSwitches[j]=switches[i];
     }
     memcpy(rows,ordered,sizeof(ordered));
+    if (switches) memcpy(switches,orderedSwitches,sizeof(orderedSwitches));
     return YES;
 }
 static NSData *currentBuildHash(void) {
@@ -37,6 +40,25 @@ static NSData *currentBuildHash(void) {
     CFRelease(code);
     NSDictionary *signature=CFBridgingRelease(info);
     return result==errSecSuccess ? signature[(__bridge NSString *)kSecCodeInfoUnique] : nil;
+}
+
+static NSImage *menuResponseIcon(void) {
+    NSImage *image=[NSImage imageWithSize:NSMakeSize(22,16) flipped:YES drawingHandler:^BOOL(NSRect rect) {
+        (void)rect;
+        NSBezierPath *curve=[NSBezierPath bezierPath];
+        [curve moveToPoint:NSMakePoint(1,7.5)];
+        [curve curveToPoint:NSMakePoint(9,10) controlPoint1:NSMakePoint(4,8.4) controlPoint2:NSMakePoint(6,10.6)];
+        [curve curveToPoint:NSMakePoint(15,3.5) controlPoint1:NSMakePoint(12,10) controlPoint2:NSMakePoint(13,3.5)];
+        [curve curveToPoint:NSMakePoint(18,11.5) controlPoint1:NSMakePoint(16.7,3.5) controlPoint2:NSMakePoint(17,11.5)];
+        [curve curveToPoint:NSMakePoint(21,12) controlPoint1:NSMakePoint(19.2,11.5) controlPoint2:NSMakePoint(19.2,8)];
+        curve.lineWidth=1.8;
+        curve.lineCapStyle=NSLineCapStyleRound;
+        [NSColor.blackColor setStroke];
+        [curve stroke];
+        return YES;
+    }];
+    image.template=YES;
+    return image;
 }
 
 static NSArray *types(void) { return @[@"Peak",@"Low pass",@"High pass",@"Band pass",@"Low shelf",@"High shelf",@"Notch",@"All pass"]; }
@@ -90,7 +112,7 @@ static BOOL readNumber(NSTextField *field,double *value) {
 - (void)drawKnob:(NSRect)rect { (void)rect; }
 @end
 
-@interface App : NSObject <NSApplicationDelegate,NSTextFieldDelegate,NSMenuDelegate>
+@interface App : NSObject <NSApplicationDelegate,NSTextFieldDelegate,NSMenuDelegate,NSTableViewDataSource>
 @end
 @implementation App {
     NSWindow *window;
@@ -121,6 +143,11 @@ static BOOL readNumber(NSTextField *field,double *value) {
     NSPopUpButton *presetMenu;
     NSDictionary *library;
     NSURL *libraryURL;
+    NSArray<NSString *> *editingNames;
+    NSMutableDictionary *manualBands;
+    WaveIR *manualImpulse;
+    NSString *manualImpulseTitle;
+    float manualBypass;
     NSString *currentPreset;
     NSPopUpButton *rates;
     NSTextField *volumeText;
@@ -159,8 +186,7 @@ static BOOL readNumber(NSTextField *field,double *value) {
         if (data & 1) return YES;
         [self toggleMute:nil];
     } else {
-        if (level==volume.minValue && key==NX_KEYTYPE_SOUND_UP) level=beforeMute;
-        else level=key==NX_KEYTYPE_SOUND_UP ? floor(level)+1 : ceil(level)-1;
+        level += key==NX_KEYTYPE_SOUND_UP ? 1.0/16 : -1.0/16;
         volume.doubleValue=fmax(volume.minValue,fmin(volume.maxValue,level));
         [self applyVolume:volume];
     }
@@ -230,7 +256,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         hudSlider.target=self;
         hudSlider.action=@selector(adjustHUDVolume:);
         hudSlider.continuous=YES;
-        hudSlider.accessibilityLabel=@"Playback volume in decibels";
+        hudSlider.accessibilityLabel=@"Playback volume";
         [background addSubview:hudSlider];
     }
     hudSlider.doubleValue=volume.doubleValue;
@@ -256,6 +282,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     }];
 }
 - (void)adjustHUDVolume:(NSSlider *)sender {
+    if (!volume.enabled) return;
     volume.doubleValue=sender.doubleValue;
     [self adjustVolume:volume];
     [self showVolumeHUD];
@@ -399,7 +426,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     menu.autoenablesItems=NO;
     NSView *controls=[[NSView alloc] initWithFrame:NSMakeRect(0,0,268,78)];
     label(controls,@"Enable EQ",NSMakeRect(12,46,145,20)).font=[NSFont systemFontOfSize:[NSFont menuFontOfSize:0].pointSize weight:NSFontWeightSemibold];
-    menuEQ=[[NSSwitch alloc] initWithFrame:NSMakeRect(208,43,44,26)];
+    menuEQ=[[NSSwitch alloc] initWithFrame:NSMakeRect(208,43,54,26)];
     menuEQ.target=self; menuEQ.action=@selector(toggleMenuBarEQ:);
     menuEQ.accessibilityLabel=@"Enable EQ";
     [controls addSubview:menuEQ];
@@ -413,7 +440,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     menuVolume=[NSSlider sliderWithValue:volume.doubleValue minValue:volume.minValue maxValue:volume.maxValue
                                   target:self action:@selector(adjustMenuVolume:)];
     menuVolume.continuous=YES; menuVolume.frame=NSMakeRect(40,8,186,25);
-    menuVolume.accessibilityLabel=@"Playback volume in decibels";
+    menuVolume.accessibilityLabel=@"Playback volume";
     [controls addSubview:menuVolume];
     NSMenuItem *item=[NSMenuItem new];
     item.view=controls; [menu addItem:item];
@@ -424,17 +451,28 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     [self applyVolume:volume];
 }
 - (void)adjustVolume:(NSSlider *)slider {
-    slider.doubleValue=round(slider.doubleValue);
     [self applyVolume:slider];
 }
 - (void)applyVolume:(NSSlider *)slider {
-    double levelDB=slider.doubleValue;
-    BOOL muted=levelDB<=slider.minValue;
-    if (!muted) beforeMute=levelDB;
+    double position=slider.doubleValue;
+    if (!volume.enabled || busy || !selected) return;
+    // Reserve zero for mute and keep the quietest audible setting at -30 dB.
+    if (![route hasHardwareVolume] && position>0) position=fmax(1.0/16,position);
+    @try { [route setVolumePosition:position]; }
+    @catch (NSException *e) { position=0; status.stringValue=e.reason; }
+    [self displayVolume:position];
+}
+- (void)displayVolume:(double)position {
+    volume.doubleValue=position;
+    BOOL muted=position==0;
+    if (!muted) beforeMute=position;
     muteButton.state=muted ? NSControlStateValueOn : NSControlStateValueOff;
-    output_dsp_set_volume(muted ? 0 : pow(10,levelDB/20));
-    menuVolume.doubleValue=levelDB;
-    volumeText.stringValue=muted ? @"Mute" : [NSString stringWithFormat:@"%.1f dB",levelDB];
+    menuVolume.doubleValue=position;
+    double levelDB=[route volumeDecibelsAtPosition:position];
+    if (muted && ![route hasHardwareVolume]) volumeText.stringValue=@"Mute";
+    else if (isfinite(levelDB)) volumeText.stringValue=[NSString stringWithFormat:@"%.1f dB",levelDB];
+    else if (levelDB==-INFINITY) volumeText.stringValue=@"−∞ dB";
+    else volumeText.stringValue=[NSString stringWithFormat:@"%.0f%%",100*position];
 }
 - (void)publish {
     struct EqualizerPreset p = {.preamp=preamp};
@@ -444,10 +482,13 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     bypassLabel.stringValue=convolutionMode && eqEnabled.state==NSControlStateValueOn ? @"Bypass (dB)" : @"Preamp (dB)";
     response.preset=p;
     BOOL useEQ=eqEnabled.state==NSControlStateValueOn;
-    menuEQ.state=eqEnabled.state;
+    if (menuEQ.state!=eqEnabled.state) {
+        if (statusMenuOpen) menuEQ.animator.state=eqEnabled.state;
+        else menuEQ.state=eqEnabled.state;
+    }
     NSString *state=useEQ ? @"EQ on" : @"EQ off";
-    eqStatus.button.image=[NSImage imageWithSystemSymbolName:useEQ ? @"waveform.circle.fill" : @"waveform.circle"
-                                   accessibilityDescription:state];
+    eqStatus.button.alphaValue=useEQ ? 1 : 0.65;
+    eqStatus.button.accessibilityLabel=[NSString stringWithFormat:@"mac-eq, %@",state];
     eqStatus.button.toolTip=[NSString stringWithFormat:@"mac-eq · %@",state];
     if (convolutionMode) [route setEQEnabled:eqEnabled.state==NSControlStateValueOn];
     parametric_eq_publish(&p,useEQ && !emptyImpulse);
@@ -564,6 +605,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
 - (void)slide:(NSSlider *)sender {
     if (fixedBand && sender!=preampSlider) {
         NSInteger i=sender.tag;
+        active[i]=YES;
         bands[i].gain=round(sender.doubleValue*10)/10;
         sender.doubleValue=bands[i].gain;
         fixedValues[i].stringValue=[NSString stringWithFormat:@"%+.1f",bands[i].gain];
@@ -597,6 +639,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
 - (void)stopRouteWithMessage:(NSString *)message {
     busy=YES;
     selected=nil;
+    muteButton.enabled=volume.enabled=NO;
     releaseButton.enabled=outputs.enabled=rates.enabled=NO;
     [outputs selectItemAtIndex:-1];
     [rates removeAllItems];
@@ -649,10 +692,10 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         return;
     }
     NSNumber *prior=selected;
-    double oldGain=volume.doubleValue<=volume.minValue ? 0 : pow(10,volume.doubleValue/20);
+    double oldPosition=volume.doubleValue;
     double priorRate=[route runningRate];
     releaseButton.enabled=rates.enabled=NO;
-    NSNumber *retryGain=(recovering || rate) ? @(oldGain) : nil;
+    NSNumber *retryGain=(recovering || rate) ? @(oldPosition) : nil;
     muteButton.enabled=volume.enabled=NO;
     busy=YES;
     outputs.enabled=NO;
@@ -666,7 +709,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
             error=e.reason;
             running=nil;
             if (prior && (rate || ![prior isEqual:choice])) {
-                @try { initialLevel=[self->route start:prior.unsignedIntValue volumeOverride:@(oldGain) rate:priorRate]; running=prior; }
+                @try { initialLevel=[self->route start:prior.unsignedIntValue volumeOverride:@(oldPosition) rate:priorRate]; running=prior; }
                 @catch (NSException *ignored) { (void)ignored; }
             }
         }
@@ -695,13 +738,10 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
                 if (continuous) [self->rates addItemWithTitle:@"Other rate…"];
                 [self->rates selectItemAtIndex:[self->rates indexOfItemWithRepresentedObject:actual]];
             }
-            self->muteButton.enabled=self->volume.enabled=YES;
+            self->muteButton.enabled=self->volume.enabled=running!=nil;
             if (running) {
-                double dbValue=initialLevel>0 ? 20*log10(initialLevel) : -80;
-                self->volume.minValue=initialLevel>0 ? fmin(-80,floor(dbValue)-1) : -80;
-                self->volume.doubleValue=dbValue;
-                self->beforeMute=initialLevel>0 ? dbValue : -40;
-                [self applyVolume:self->volume];
+                if (!initialLevel && !retryGain) self->beforeMute=1.0/16;
+                [self displayVolume:initialLevel];
             }
             [self->outputs selectItemAtIndex:running ? [self->outputs indexOfItemWithRepresentedObject:running] : -1];
             self->status.stringValue=error ?: @"USB DAC clock · Exclusive playback. Select mac-eq in Sound Settings → Output.";
@@ -746,8 +786,8 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         switches[i]=[row[@"enabled"] boolValue];
     }
     if (fixedBand) {
-        for (int i=0;i<Bands;i++) if (!switches[i]) return NO;
-        if (!fixedBandRows(decoded,Bands)) return NO;
+        for (int i=0;i<Bands;i++) if (decoded[i].fc!=fixedFrequencies[i]) return NO;
+        if (!fixedBandRows(decoded,Bands,NULL)) return NO;
     }
     memcpy(bands,decoded,sizeof(bands));
     memcpy(active,switches,sizeof(active));
@@ -771,11 +811,23 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
 }
 - (void)refreshPresetMenu {
     [presetMenu removeAllItems];
-    for (NSString *name in [[library[[self presetNamespace]] allKeys] sortedArrayUsingSelector:@selector(localizedStandardCompare:)])
-        [presetMenu addItemWithTitle:name];
-    [presetMenu selectItemAtIndex:currentPreset ? [presetMenu indexOfItemWithTitle:currentPreset] : -1];
-    presetMenu.enabled=mode.enabled && presetMenu.numberOfItems>0;
-    save.enabled=mode.enabled && (!convolutionMode || lastImpulse!=nil);
+    [presetMenu addItemWithTitle:@"Edit List…"];
+    presetMenu.lastItem.tag=2;
+    [presetMenu.menu addItem:NSMenuItem.separatorItem];
+    [presetMenu addItemWithTitle:@"Manual"];
+    presetMenu.lastItem.tag=1;
+    NSInteger selectedIndex=presetMenu.numberOfItems-1;
+    [presetMenu.menu addItem:NSMenuItem.separatorItem];
+    for (NSString *name in [[library[[self presetNamespace]] allKeys] sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) {
+        NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:name action:nil keyEquivalent:@""];
+        item.representedObject=name;
+        [presetMenu.menu addItem:item];
+        if ([name isEqual:currentPreset]) selectedIndex=presetMenu.numberOfItems-1;
+    }
+    [presetMenu selectItemAtIndex:selectedIndex];
+    presetMenu.enabled=mode.enabled && library!=nil;
+    save.title=currentPreset ? @"Save" : @"Save As…";
+    save.enabled=presetMenu.enabled && (!convolutionMode || lastImpulse!=nil);
 }
 - (void)showPresetError:(NSString *)message {
     NSAlert *alert=[NSAlert new];
@@ -830,12 +882,20 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     [self refreshPresetMenu];
 }
 - (void)selectPreset:(id)sender {
-    NSString *name=presetMenu.titleOfSelectedItem;
+    NSInteger command=presetMenu.selectedItem.tag;
+    if (command) {
+        [self refreshPresetMenu];
+        if (command==1) [self selectManual]; else [self editPresetList];
+        return;
+    }
+    NSString *name=presetMenu.selectedItem.representedObject;
+    if (!name) return;
     if (convolutionMode) {
         if (name && ![name isEqualToString:currentPreset])
             [self prepareConvolution:YES url:nil preset:name];
         return;
     }
+    [self rememberManual];
     if (![self applySnapshot:library[[self presetNamespace]][name] loadPreamp:YES]) {
         [self refreshPresetMenu];
         [self showPresetError:@"This preset contains invalid EQ settings."];
@@ -843,60 +903,170 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     }
     currentPreset=name;
     [self rememberPreset];
+    [self refreshPresetMenu];
 }
 - (NSString *)existingPreset:(NSString *)name {
     for (NSString *key in library[[self presetNamespace]])
         if ([key caseInsensitiveCompare:name]==NSOrderedSame) return key;
     return nil;
 }
-- (BOOL)storePreset:(NSString *)name error:(NSError **)error {
+- (BOOL)writePresetGroup:(NSDictionary *)group {
     NSMutableDictionary *next=[library mutableCopy];
-    NSDictionary *snapshot=[self presetSnapshot];
-    if (!snapshot) {
-        if (error) *error=[NSError errorWithDomain:@"mac-eq" code:1 userInfo:@{NSLocalizedDescriptionKey:@"A tap exceeds the float32 range."}];
+    next[[self presetNamespace]]=group;
+    NSError *failure=nil;
+    NSData *data=[NSPropertyListSerialization dataWithPropertyList:next format:NSPropertyListBinaryFormat_v1_0 options:0 error:&failure];
+    if (!data || ![NSFileManager.defaultManager createDirectoryAtURL:libraryURL.URLByDeletingLastPathComponent
+        withIntermediateDirectories:YES attributes:nil error:&failure] ||
+        ![data writeToURL:libraryURL options:NSDataWritingAtomic error:&failure]) {
+        [self showPresetError:failure.localizedDescription];
         return NO;
     }
-    NSString *modeKey=[self presetNamespace];
-    NSMutableDictionary *group=[library[modeKey] mutableCopy] ?: [NSMutableDictionary dictionary];
-    group[name]=snapshot;
-    next[modeKey]=group;
-    NSData *data=[NSPropertyListSerialization dataWithPropertyList:next format:NSPropertyListBinaryFormat_v1_0 options:0 error:error];
-    if (!data || ![NSFileManager.defaultManager createDirectoryAtURL:libraryURL.URLByDeletingLastPathComponent
-        withIntermediateDirectories:YES attributes:nil error:error] ||
-        ![data writeToURL:libraryURL options:NSDataWritingAtomic error:error]) return NO;
     library=next;
+    return YES;
+}
+- (NSString *)promptName:(NSString *)title original:(NSString *)original {
+    NSAlert *dialog=[NSAlert new];
+    dialog.messageText=title;
+    NSTextField *field=[[NSTextField alloc] initWithFrame:NSMakeRect(0,0,300,24)];
+    field.stringValue=original ?: @"";
+    field.placeholderString=@"Preset name";
+    dialog.accessoryView=field;
+    dialog.window.initialFirstResponder=field;
+    [dialog addButtonWithTitle:@"OK"]; [dialog addButtonWithTitle:@"Cancel"];
+    while ([dialog runModal]==NSAlertFirstButtonReturn) {
+        NSString *name=[field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (!name.length) { dialog.informativeText=@"Enter a preset name."; continue; }
+        if ([name caseInsensitiveCompare:@"Manual"]==NSOrderedSame) {
+            dialog.informativeText=@"Manual is reserved for the temporary profile.";
+            continue;
+        }
+        NSString *existing=[self existingPreset:name];
+        if (existing && ![existing isEqual:original]) {
+            dialog.informativeText=@"A preset with that name already exists.";
+            continue;
+        }
+        return name;
+    }
+    return nil;
+}
+- (BOOL)storeSnapshot:(NSDictionary *)snapshot name:(NSString *)name {
+    if (!snapshot) { [self showPresetError:@"Cannot save this filter."]; return NO; }
+    NSMutableDictionary *group=[library[[self presetNamespace]] mutableCopy] ?: [NSMutableDictionary dictionary];
+    group[name]=snapshot;
+    if (![self writePresetGroup:group]) return NO;
+    [self rememberManual];
     currentPreset=name;
     [self rememberPreset];
     [self refreshPresetMenu];
     return YES;
 }
-- (void)saveAs:(id)sender {
-    if (!library) { [self showPresetError:@"The existing library could not be read."]; return; }
-    if ([window.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)window.firstResponder isFieldEditor])
-        [window makeFirstResponder:nil];
-    NSAlert *dialog=[NSAlert new];
-    dialog.messageText=@"Save Preset As";
-    dialog.informativeText=@"Preset name";
-    NSTextField *field=[[NSTextField alloc] initWithFrame:NSMakeRect(0,0,300,24)];
-    field.stringValue=currentPreset ?: @"";
-    dialog.accessoryView=field;
-    dialog.window.initialFirstResponder=field;
-    [dialog addButtonWithTitle:@"Save"]; [dialog addButtonWithTitle:@"Cancel"];
-    while ([dialog runModal]==NSAlertFirstButtonReturn) {
-        NSString *name=[field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (!name.length) { dialog.informativeText=@"Enter a preset name."; continue; }
-        NSString *existing=[self existingPreset:name];
-        if (existing) {
-            NSAlert *confirm=[NSAlert new];
-            confirm.messageText=[NSString stringWithFormat:@"Overwrite “%@”?",existing];
-            confirm.informativeText=@"This replaces its saved EQ settings.";
-            [confirm addButtonWithTitle:@"Cancel"]; [confirm addButtonWithTitle:@"Overwrite"];
-            if ([confirm runModal]!=NSAlertSecondButtonReturn) return;
-        }
-        NSError *error=nil;
-        if (![self storePreset:existing ?: name error:&error]) [self showPresetError:error.localizedDescription];
+- (void)rememberManual {
+    if (currentPreset) return;
+    if (convolutionMode) {
+        manualImpulse=lastImpulse;
+        manualImpulseTitle=impulseTitle;
+        manualBypass=preamp;
+    } else manualBands[[self presetNamespace]]=[self biquadSnapshot];
+}
+- (void)selectManual {
+    [window makeFirstResponder:nil];
+    if (!currentPreset) return;
+    if (convolutionMode) {
+        [self prepareConvolution:YES url:nil preset:nil manual:YES];
         return;
     }
+    NSDictionary *draft=manualBands[[self presetNamespace]];
+    if (draft) [self applySnapshot:draft loadPreamp:YES];
+    else {
+        for (int i=0;i<Bands;i++) {
+            bands[i]=(struct EqualizerFilterParameter){PEAKING,fixedFrequencies[i],0,1.41f};
+            active[i]=NO;
+        }
+        [self refreshEditor]; [self publish];
+    }
+    currentPreset=nil;
+    [self refreshPresetMenu];
+}
+- (void)savePreset:(id)sender {
+    [window makeFirstResponder:nil];
+    if (!library) { [self showPresetError:@"The preset library is unavailable."]; return; }
+    NSString *name=currentPreset ?: [self promptName:@"Name Preset" original:nil];
+    if (name) [self storeSnapshot:[self presetSnapshot] name:name];
+}
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)table { return editingNames.count; }
+- (id)tableView:(NSTableView *)table objectValueForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
+    return editingNames[row];
+}
+- (void)updateReferencesFrom:(NSString *)old to:(NSString *)name {
+    NSString *group=[self presetNamespace];
+    if ([currentPreset isEqual:old]) currentPreset=name;
+    if (convolutionMode) {
+        if ([convolutionName isEqual:old]) convolutionName=name;
+    } else {
+        if ([parametricName isEqual:old]) parametricName=name;
+        if ([biquadNames[group] isEqual:old]) biquadNames[group]=name;
+    }
+    NSDictionary *previous=@{@"mode":group,@"name":old};
+    NSDictionary *replacement=name ? @{@"mode":group,@"name":name} : nil;
+    NSUserDefaults *prefs=NSUserDefaults.standardUserDefaults;
+    if ([[prefs objectForKey:@"SelectedEQPreset"] isEqual:previous])
+        [prefs setObject:replacement forKey:@"SelectedEQPreset"];
+    NSMutableArray *recent=[[prefs arrayForKey:@"RecentEQPresets"] mutableCopy];
+    NSUInteger index=[recent indexOfObject:previous];
+    if (recent && index!=NSNotFound) {
+        if (replacement) recent[index]=replacement; else [recent removeObjectAtIndex:index];
+        [prefs setObject:recent forKey:@"RecentEQPresets"];
+    }
+}
+- (void)editPresetList {
+    NSAlert *dialog=[NSAlert new];
+    dialog.messageText=@"EQ Presets";
+    NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,300,200)];
+    NSTableView *table=[[NSTableView alloc] initWithFrame:scroll.bounds];
+    NSTableColumn *column=[[NSTableColumn alloc] initWithIdentifier:@"name"];
+    column.width=280; column.editable=NO;
+    [table addTableColumn:column];
+    table.headerView=nil; table.dataSource=self;
+    scroll.hasVerticalScroller=YES; scroll.documentView=table;
+    dialog.accessoryView=scroll;
+    [dialog addButtonWithTitle:@"Done"];
+    NSButton *rename=[dialog addButtonWithTitle:@"Rename…"];
+    NSButton *remove=[dialog addButtonWithTitle:@"Delete"];
+    NSString *selection=currentPreset;
+    while (YES) {
+        editingNames=[[library[[self presetNamespace]] allKeys] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+        [table reloadData];
+        rename.enabled=remove.enabled=editingNames.count>0;
+        if (editingNames.count) {
+            NSUInteger row=selection ? [editingNames indexOfObject:selection] : NSNotFound;
+            [table selectRowIndexes:[NSIndexSet indexSetWithIndex:row==NSNotFound ? 0 : row] byExtendingSelection:NO];
+        }
+        NSModalResponse result=[dialog runModal];
+        if (result==NSAlertFirstButtonReturn || result<NSAlertFirstButtonReturn) break;
+        if (table.selectedRow<0) continue;
+        NSString *old=editingNames[table.selectedRow];
+        NSString *name=nil;
+        if (result==NSAlertSecondButtonReturn) {
+            name=[self promptName:@"Rename Preset" original:old];
+            if (!name || [name isEqual:old]) continue;
+        } else {
+            NSAlert *confirm=[NSAlert new];
+            confirm.messageText=[NSString stringWithFormat:@"Delete “%@”?",old];
+            [confirm addButtonWithTitle:@"Cancel"]; [confirm addButtonWithTitle:@"Delete"];
+            if ([confirm runModal]!=NSAlertSecondButtonReturn) continue;
+        }
+        NSMutableDictionary *group=[library[[self presetNamespace]] mutableCopy];
+        if (name) group[name]=group[old];
+        [group removeObjectForKey:old];
+        if (![self writePresetGroup:group]) continue;
+        BOOL removingActive=!name && [currentPreset isEqual:old];
+        if (removingActive) [self selectManual];
+        [self updateReferencesFrom:old to:name];
+        selection=name;
+        [self refreshPresetMenu];
+        if (removingActive && convolutionMode) break;
+    }
+    editingNames=nil;
 }
 - (void)loadPreset:(id)sender {
     NSOpenPanel *panel=[NSOpenPanel openPanel];
@@ -934,23 +1104,23 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         NSData *data=[text.string dataUsingEncoding:NSUTF8StringEncoding];
         struct EqualizerPreset p={0};
         FILE *file=data.length ? fmemopen((void *)data.bytes,data.length,"r") : NULL;
-        BOOL ok=file && EqualizerLoadPreset(&p,file)==0;
+        bool bandEnabled[MAX_EQ_FILTERS]={0};
+        BOOL ok=file && EqualizerLoadPreset(&p,file,bandEnabled)==0;
         if (file) fclose(file);
         BOOL hasCommand=[text.string rangeOfString:@"(?im)^\\s*(preamp|filter)\\b" options:NSRegularExpressionSearch].location!=NSNotFound;
         ok=ok && hasCommand && p.num_filters<=Bands && isfinite(p.preamp) && fabs(p.preamp)<=120;
         for (int i=0;ok && i<p.num_filters;i++) ok=valid(p.filters[i]);
-        if (fixedBand && (!ok || !fixedBandRows(p.filters,p.num_filters))) {
-            dialog.informativeText=@"Use one ON PK filter per displayed frequency, Q 1.41, and gains from −12 to +12 dB.";
+        if (fixedBand && (!ok || !fixedBandRows(p.filters,p.num_filters,bandEnabled))) {
+            dialog.informativeText=@"Use one PK filter per displayed frequency, Q 1.41, and gains from −12 to +12 dB.";
             continue;
         }
         if (!ok) { dialog.informativeText=@"Check the preset syntax and values. Up to 10 filters are supported."; continue; }
-        currentPreset=nil;
         [self refreshPresetMenu];
         parametricConfigured=YES;
         preamp=gainStepDB(p.preamp);
         for (int i=0;i<Bands;i++) {
-            active[i]=i<p.num_filters;
-            bands[i]=active[i] ? p.filters[i] : (struct EqualizerFilterParameter){PEAKING,frequencies[i],0,1};
+            active[i]=i<p.num_filters && bandEnabled[i];
+            bands[i]=i<p.num_filters ? p.filters[i] : (struct EqualizerFilterParameter){PEAKING,frequencies[i],0,1};
         }
         [self refreshEditor]; [self publish];
         break;
@@ -1001,6 +1171,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     [mode selectItemAtIndex:convolutionMode ? ConvolutionIndex : (fixedBand ? FixedBandIndex : ParametricIndex)];
 }
 - (BOOL)selectBiquadEditor:(BOOL)fixed snapshot:(NSDictionary *)snapshot {
+    [self rememberManual];
     if (fixed==fixedBand) return snapshot ? [self applySnapshot:snapshot loadPreamp:YES] : YES;
     if ([window.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)window.firstResponder isFieldEditor])
         [window makeFirstResponder:nil];
@@ -1017,7 +1188,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     } else {
         for (int i=0;i<Bands;i++) {
             bands[i]=(struct EqualizerFilterParameter){PEAKING,fixedFrequencies[i],0,1.41f};
-            active[i]=YES;
+            active[i]=NO;
         }
         parametricConfigured=NO;
         [self refreshEditor]; [self publish];
@@ -1042,6 +1213,10 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     [self prepareConvolution:wantsFIR url:nil preset:nil];
 }
 - (void)prepareConvolution:(BOOL)wantsFIR url:(NSURL *)url preset:(NSString *)name {
+    [self prepareConvolution:wantsFIR url:url preset:name manual:NO];
+}
+- (void)prepareConvolution:(BOOL)wantsFIR url:(NSURL *)url preset:(NSString *)name manual:(BOOL)manual {
+    [self rememberManual];
     NSDictionary *entry=name ? library[@"convolution"][name] : nil;
     WaveIR *cached=lastImpulse;
     if ([window.firstResponder isKindOfClass:NSTextView.class] && [(NSTextView *)window.firstResponder isFieldEditor])
@@ -1066,7 +1241,8 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
                 candidate=[WaveIR fromSnapshot:entry[@"impulse"]];
                 if (!candidate) [NSException raise:@"ImpulseResponse" format:@"Invalid saved impulse response."];
             } else if (url) candidate=[WaveIR read:url];
-            else if (wantsFIR) candidate=cached;
+            else if (manual) candidate=self->manualImpulse ?: [WaveIR unity];
+            else if (wantsFIR) candidate=cached ?: [WaveIR unity];
             [self->route setImpulse:candidate];
         } @catch (NSException *e) { error=e.reason; }
         dispatch_async(dispatch_get_main_queue(),^{
@@ -1090,9 +1266,14 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
                 if (!wantsFIR) [self refreshEditor];
                 self->useImpulseReference=wantsFIR && (entry || url);
                 if (candidate) self->lastImpulse=candidate;
+                if (manual || enteringEmpty) self->impulseTitle=self->manualImpulseTitle ?: @"Unity";
                 if (entry) self->impulseTitle=[entry[@"filename"] isKindOfClass:NSString.class] ? entry[@"filename"] : name;
                 if (url) self->impulseTitle=url.lastPathComponent;
-                self->currentPreset=wantsFIR ? (entry || url ? name : self->convolutionName) : self->parametricName;
+                self->currentPreset=wantsFIR ? (entry ? name : self->convolutionName) : self->parametricName;
+                if (manual) {
+                    self->convolutionName=self->currentPreset=nil;
+                    if (self->manualImpulse) self->preamp=self->manualBypass;
+                }
                 NSString *selectedName=self->currentPreset;
                 NSDictionary *selectedEntry=selectedName ? self->library[[self presetNamespace]][selectedName] : nil;
                 if (!selectedEntry || (selectedEntry[@"impulse"]!=nil)!=wantsFIR) self->currentPreset=nil;
@@ -1109,6 +1290,8 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     });
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
+    NSImage *icon=[NSBundle.mainBundle imageForResource:@"AppIcon"];
+    if (icon) NSApp.applicationIconImage=icon;
     NSMenu *menu=[NSMenu new];
     NSMenuItem *appItem=[NSMenuItem new]; [menu addItem:appItem];
     appItem.submenu=[NSMenu new];
@@ -1136,16 +1319,17 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     editorControls=[NSMutableArray array];
     label(v,@"Preset",NSMakeRect(215,483,48,22));
     presetMenu=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(265,480,191,28)];
+    presetMenu.menu.autoenablesItems=NO;
     presetMenu.target=self; presetMenu.action=@selector(selectPreset:);
     [v addSubview:presetMenu];
-    save=[NSButton buttonWithTitle:@"Save As…" target:self action:@selector(saveAs:)];
+    save=[NSButton buttonWithTitle:@"Save" target:self action:@selector(savePreset:)];
     save.frame=NSMakeRect(460,480,96,28); [v addSubview:save];
     label(v,@"Sample rate",NSMakeRect(325,570,75,22));
     rates=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(401,567,110,28)];
     rates.enabled=NO; rates.target=self; rates.action=@selector(chooseRate:);
     [v addSubview:rates];
     label(v,@"Volume",NSMakeRect(20,526,110,22));
-    volume=[NSSlider sliderWithValue:-40 minValue:-80 maxValue:0 target:self action:@selector(adjustVolume:)];
+    volume=[NSSlider sliderWithValue:1 minValue:0 maxValue:1 target:self action:@selector(adjustVolume:)];
     volume.frame=NSMakeRect(138,526,281,24);
     volume.continuous=YES;
     [v addSubview:volume];
@@ -1153,8 +1337,8 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     muteButton=[NSButton checkboxWithTitle:@"Mute" target:self action:@selector(toggleMute:)];
     muteButton.frame=NSMakeRect(530,525,105,25);
     [v addSubview:muteButton];
-    beforeMute=-40;
-    [self adjustVolume:volume];
+    beforeMute=volume.doubleValue;
+    muteButton.enabled=volume.enabled=NO;
     label(v,@"USB DAC",NSMakeRect(20,570,65,22));
     outputs=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(82,567,233,28)];
     outputs.target=self; outputs.action=@selector(choose:); [v addSubview:outputs];
@@ -1173,6 +1357,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     eqEnabled.state=NSControlStateValueOn;
     eqEnabled.toolTip=@"Bypass the selected EQ mode. Preamp gain stays active.";
     [v addSubview:eqEnabled];
+    manualBands=[NSMutableDictionary dictionary];
     biquadDrafts=[NSMutableDictionary dictionary];
     biquadNames=[NSMutableDictionary dictionary];
     bandTable=[NSMutableArray array];
@@ -1181,7 +1366,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     for (int i=0;i<5;i++) [bandTable addObject:label(v,headers[i],NSMakeRect(columns[i],402,105,20))];
     for (int i=0;i<Bands;i++) {
         int y=367-i*34;
-        bands[i]=(struct EqualizerFilterParameter){PEAKING,frequencies[i],0,1}; active[i]=YES;
+        bands[i]=(struct EqualizerFilterParameter){PEAKING,fixedFrequencies[i],0,1.41f}; active[i]=NO;
         enabled[i]=[NSButton checkboxWithTitle:@"" target:self action:@selector(commit:)];
         enabled[i].frame=NSMakeRect(20,y,52,25); [v addSubview:enabled[i]];
         type[i]=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(72,y,126,26)];
@@ -1241,6 +1426,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     tapInfo.hidden=YES;
     [v scrollPoint:NSMakePoint(0,830)];
     eqStatus=[NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+    eqStatus.button.image=menuResponseIcon();
     [self installStatusMenu];
     [self refreshEditor]; [self publish];
     [window center];

@@ -6,6 +6,15 @@
 @implementation WaveIR {
     NSData *samples;
     double sourceRate;
+    BOOL nativeUnity;
+}
++ (instancetype)unity {
+    WaveIR *ir=[WaveIR new];
+    float64x2_t taps={1,1};
+    ir->samples=[NSData dataWithBytes:&taps length:sizeof(taps)];
+    ir->sourceRate=48000;
+    ir->nativeUnity=YES;
+    return ir;
 }
 + (instancetype)read:(NSURL *)url {
     ExtAudioFileRef file=NULL;
@@ -61,7 +70,7 @@
         if (fabs(src[i])>FLT_MAX) return nil;
         dst[i]=(float)src[i];
     }
-    return @{@"rate":@(sourceRate), @"f32le":data};
+    return @{@"rate":@(sourceRate), @"f32le":data, @"nativeUnity":@(nativeUnity)};
 }
 + (instancetype)fromSnapshot:(NSDictionary *)snapshot {
     if (![snapshot isKindOfClass:NSDictionary.class] ||
@@ -79,12 +88,13 @@
         if (!isfinite(tap)) return nil;
         dst[i]=tap;
     }
+    if ([snapshot[@"nativeUnity"] isEqual:@YES] && data.length==stride && dst[0]==1 && dst[1]==1) return [WaveIR unity];
     WaveIR *ir=[WaveIR new]; ir->sourceRate=rate; ir->samples=decoded;
     return ir;
 }
 - (double)sourceRate { return sourceRate; }
 - (struct fir_stream *)newStreamAtRate:(double)rate {
-    struct fir_stream *s=fir_create(samples.bytes,samples.length/sizeof(float64x2_t),sourceRate,rate);
+    struct fir_stream *s=fir_create(samples.bytes,samples.length/sizeof(float64x2_t),nativeUnity ? rate : sourceRate,rate);
     if (!s) [NSException raise:@"ImpulseResponse" format:@"Could not prepare this impulse at %.0f Hz (filter size or memory limit).",rate];
     return s;
 }

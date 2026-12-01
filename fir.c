@@ -170,7 +170,7 @@ static R *upsample(const R *src, size_t length, double from, double to, size_t *
 }
 
 struct fir_stream *fir_create(const R *src,size_t length,double from,double to) {
-    if (!src || !length || !(from==44100 || from==48000) ||
+    if (!src || !length || !(from==to || from==44100 || from==48000) ||
         !isfinite(to) || to<1 || to>UINT32_MAX || length>INT32_MAX ||
         (length+2.0*Guard)*fmax(1,to/from)>4194304) return NULL;
     size_t sourceLength=length;

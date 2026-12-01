@@ -28,6 +28,58 @@ static void compareDirect(void) {
     fir_destroy(s);
 }
 
+static void compareOneShot(void) {
+    enum { Taps=16003, Signal=17011, Length=Signal+Taps-1, FFT=65536, Hop=512 };
+    _Static_assert(FFT >= Length, "Pad the one-shot FFT to prevent circular wraparound");
+    float64x2_t *h=calloc(Taps,sizeof(*h));
+    assert(h);
+    for (int i=0;i<Taps;i++)
+        h[i]=(float64x2_t){sin(.13*i)/Taps,cos(.19*i)/Taps};
+    h[0]+=(float64x2_t){.5,.25};
+    h[Taps-1]+=(float64x2_t){-.25,.5};
+
+    struct fft_convolute *plan=fft_convolute_create(FFT,FFT,FFT,h,Taps,1);
+    struct fir_stream *stream=fir_create(h,Taps,48000,48000);
+    assert(plan && stream);
+    float64x2_t *reference=fft_convolute_alloc_buf(plan);
+    void *scratch=fft_convolute_alloc_buf(plan);
+    float *samples=calloc(2*(Length+Hop),sizeof(*samples));
+    assert(reference && scratch && samples);
+    for (int i=0;i<FFT;i++) {
+        if (i<Signal) {
+            samples[2*i]=(float)sin(.031*i+.4);
+            samples[2*i+1]=(float)cos(.047*i);
+            reference[i]=(float64x2_t){samples[2*i],samples[2*i+1]};
+        } else reference[i]=(float64x2_t){0,0};
+    }
+    fft_convolute_apply(plan,reference,scratch);
+
+    // Feed identical input, then silence until the final tap has emerged.
+    const int callbacks[]={127,512,937};
+    double worst=0;
+    for (int start=0,block=0;start<Length+Hop;block++) {
+        int count=callbacks[block%3];
+        if (count>Length+Hop-start) count=Length+Hop-start;
+        float *chunk=samples+2*start;
+        fir_process(stream,chunk,chunk,count,true,1);
+        for (int j=0;j<count;j++) for (int ch=0;ch<2;ch++) {
+            int frame=start+j-Hop;
+            double expected=frame<0 ? 0 : reference[frame][ch];
+            double error=fabs(chunk[2*j+ch]-expected);
+            assert(error<1e-7);
+            worst=fmax(worst,error);
+        }
+        start+=count;
+    }
+    printf("Partitioned vs one-shot: %d stereo frames, max absolute error %.3g\n",Length,worst);
+    free(samples);
+    free(scratch);
+    free(reference);
+    fft_convolute_destroy(plan);
+    fir_destroy(stream);
+    free(h);
+}
+
 static void checkResampled(double src,double dst) {
     // A delayed two-lane impulse has known DC gain and passband phase.
     float64x2_t taps[33]={0}; taps[32]=(float64x2_t){.5,-.25};
@@ -167,6 +219,7 @@ int main(void) {
     free(longIR);
     checkPeakBypass();
     compareDirect();
+    compareOneShot();
     checkResampled(44100,48000); checkResampled(48000,44100);
     checkResampled(44100,96000); checkResampled(48000,8000); checkResampled(44100,47999);
     puts("Streaming FIR, stereo separation, resampling gain: PASS");

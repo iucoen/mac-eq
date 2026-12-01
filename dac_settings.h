@@ -6,7 +6,10 @@ typedef struct {
     AudioStreamBasicDescription previous;
     BOOL formatChanged;
     AudioObjectPropertyElement channels[2];
-    Float32 levels[2];
+    Float32 balance[2], originalLevels[2];
+    UInt32 originalMute;
+    BOOL volumeCaptured;
+    BOOL hasMute;
     unsigned saved;
 } DACSettings;
 
@@ -58,66 +61,54 @@ static void configureInt32(AudioObjectID dev, double rate, DACSettings *s) {
     }
     [NSException raise:@"AudioError" format:@"DAC has no 32-bit signed integer stereo format at %.0f Hz.",rate];
 }
-// Convert the device's own volume taper to attenuation relative to full scale.
-static double gainAtLevel(AudioObjectID dev,UInt32 ch,Float32 scalar) {
-    if (scalar<=0 || scalar>=1) return scalar<=0 ? 0 : 1;
-    AudioObjectPropertyAddress a={kAudioDevicePropertyVolumeDecibels,kAudioDevicePropertyScopeOutput,ch};
-    Float32 currentDB;
-    UInt32 size=sizeof(currentDB);
-    if (!AudioObjectGetPropertyData(dev,&a,0,NULL,&size,&currentDB) && !isnan(currentDB)) {
-        AudioValueRange range;
-        size=sizeof(range);
-        a.mSelector=kAudioDevicePropertyVolumeRangeDecibels;
-        if (!AudioObjectGetPropertyData(dev,&a,0,NULL,&size,&range) && isfinite(range.mMaximum))
-            return fmin(1,pow(10,(currentDB-range.mMaximum)/20.0));
-    }
-    a.mSelector=kAudioDevicePropertyVolumeScalarToDecibels;
-    Float32 db=scalar,fullDB=1;
-    UInt32 bytes=sizeof(db);
-    if (!AudioObjectGetPropertyData(dev,&a,0,NULL,&bytes,&db) &&
-        !AudioObjectGetPropertyData(dev,&a,0,NULL,&bytes,&fullDB) && isfinite(fullDB) && !isnan(db))
-        return fmin(1,pow(10,(db-fullDB)/20.0));
-    [NSException raise:@"AudioError" format:@"Cannot determine the DAC attenuation in dB for channel %u.",ch];
-    return 0;
+static BOOL writableOutput(AudioObjectID dev, AudioObjectPropertySelector selector, UInt32 channel) {
+    AudioObjectPropertyAddress a={selector,kAudioDevicePropertyScopeOutput,channel};
+    Boolean writable=false;
+    return AudioObjectHasProperty(dev,&a) && !AudioObjectIsPropertySettable(dev,&a,&writable) && writable;
 }
+
 static double captureVolume(AudioObjectID dev,DACSettings *s) {
-    double gain=1;
-    for (UInt32 ch=0;ch<=2;ch++) {
-        AudioObjectPropertyAddress a={kAudioDevicePropertyVolumeScalar,kAudioDevicePropertyScopeOutput,ch};
-        if (!AudioObjectHasProperty(dev,&a)) continue;
-        Boolean writable=false;
-        check(AudioObjectIsPropertySettable(dev,&a,&writable),@"Inspect DAC volume control");
-        if (!writable) continue;
-        Float32 value;
-        UInt32 bytes=sizeof(value);
-        check(AudioObjectGetPropertyData(dev,&a,0,NULL,&bytes,&value),@"Read DAC volume");
-        s->channels[s->saved]=ch;
-        s->levels[s->saved++]=value;
-        gain=fmin(gain,gainAtLevel(dev,ch,value));
-        if (!ch) break;
-    }
-    return gain;
-}
-static void setFullVolume(AudioObjectID dev,DACSettings *s) {
+    if (writableOutput(dev,kAudioDevicePropertyVolumeScalar,0)) {
+        s->channels[s->saved++]=0;
+    } else if (writableOutput(dev,kAudioDevicePropertyVolumeScalar,1) &&
+               writableOutput(dev,kAudioDevicePropertyVolumeScalar,2)) {
+        s->channels[s->saved++]=1;
+        s->channels[s->saved++]=2;
+    } else return 1;
+    double position=0;
     for (unsigned i=0;i<s->saved;i++) {
         AudioObjectPropertyAddress a={kAudioDevicePropertyVolumeScalar,kAudioDevicePropertyScopeOutput,s->channels[i]};
-        Float32 full=1, value=0;
-        UInt32 bytes=sizeof(value);
-        check(AudioObjectSetPropertyData(dev,&a,0,NULL,sizeof(full),&full),@"Set DAC output level");
-        check(AudioObjectGetPropertyData(dev,&a,0,NULL,&bytes,&value),@"Check DAC volume");
-        if (fabs(value-full)>.001) [NSException raise:@"AudioError" format:@"DAC did not accept full volume."];
+        UInt32 bytes=sizeof(Float32);
+        check(AudioObjectGetPropertyData(dev,&a,0,NULL,&bytes,&s->balance[i]),@"Read DAC volume");
+        s->originalLevels[i]=s->balance[i];
+        position=fmax(position,s->balance[i]);
     }
+    for (unsigned i=0;i<s->saved;i++) s->balance[i]=position ? s->balance[i]/position : 1;
+    s->hasMute=writableOutput(dev,kAudioDevicePropertyMute,0);
+    UInt32 muted=0;
+    if (s->hasMute)
+        check(get(dev,kAudioDevicePropertyMute,kAudioDevicePropertyScopeOutput,sizeof(muted),&muted),@"Read DAC mute");
+    s->originalMute=muted;
+    s->volumeCaptured=YES;
+    return muted ? 0 : position;
 }
+
 static void restoreDAC(AudioObjectID dev,DACSettings *s) {
-    while (s->saved) {
-        unsigned i=--s->saved;
-        AudioObjectPropertyAddress a={kAudioDevicePropertyVolumeScalar,kAudioDevicePropertyScopeOutput,s->channels[i]};
-        OSStatus status=AudioObjectSetPropertyData(dev,&a,0,NULL,sizeof(Float32),&s->levels[i]);
-        if (status) NSLog(@"Restore DAC channel %u volume failed (%d)",a.mElement,status);
-    }
     if (s->formatChanged) {
         @try { applyPhysicalFormat(s->stream,s->previous); }
         @catch(NSException *e) { NSLog(@"%@",e.reason); }
+    }
+    if (s->volumeCaptured) {
+        for (unsigned i=0;i<s->saved;i++) {
+            AudioObjectPropertyAddress a={kAudioDevicePropertyVolumeScalar,kAudioDevicePropertyScopeOutput,s->channels[i]};
+            OSStatus err=AudioObjectSetPropertyData(dev,&a,0,NULL,sizeof(Float32),&s->originalLevels[i]);
+            if (err) NSLog(@"Restore DAC channel %u volume failed (%d)",a.mElement,err);
+        }
+        if (s->hasMute) {
+            AudioObjectPropertyAddress a={kAudioDevicePropertyMute,kAudioDevicePropertyScopeOutput,0};
+            OSStatus err=AudioObjectSetPropertyData(dev,&a,0,NULL,sizeof(UInt32),&s->originalMute);
+            if (err) NSLog(@"Restore DAC mute failed (%d)",err);
+        }
     }
     *s=(DACSettings){0};
 }
