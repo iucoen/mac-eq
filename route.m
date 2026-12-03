@@ -281,6 +281,12 @@ static void disposeSwaps(FIRSwap *swap) {
             @kAudioAggregateDeviceTapListKey:@[@{@kAudioSubTapUIDKey:tapUID,@kAudioSubTapDriftCompensationKey:@NO}]};
         check(AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)spec,&playback),@"Create playback route");
         matchRate(playback,requested);
+        UInt32 desiredFrames=(UInt32)fir_partition_frames(requested);
+        OSStatus bufferStatus=setProperty(playback,kAudioDevicePropertyBufferFrameSize,sizeof(desiredFrames),&desiredFrames);
+        UInt32 actualFrames=0;
+        OSStatus readStatus=get(playback,kAudioDevicePropertyBufferFrameSize,kAudioObjectPropertyScopeGlobal,sizeof(actualFrames),&actualFrames);
+        NSLog(@"mac-eq: playback buffer at %.0f Hz: requested %u frames, read back %u (set %d, read %d)",
+              requested,desiredFrames,actualFrames,bufferStatus,readStatus);
         check(get(playback,kAudioDevicePropertyStreamFormat,kAudioDevicePropertyScopeOutput,sizeof(f),&f),@"Read playback format");
         requireStereo(f);
         AudioStreamBasicDescription input = {0};

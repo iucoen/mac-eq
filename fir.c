@@ -169,6 +169,12 @@ static R *upsample(const R *src, size_t length, double from, double to, size_t *
     return converted;
 }
 
+size_t fir_partition_frames(double playbackRate) {
+    size_t hop=512;
+    for (double threshold=88200; playbackRate>=threshold; threshold*=2) hop*=2;
+    return hop;
+}
+
 struct fir_stream *fir_create(const R *src,size_t length,double from,double to) {
     if (!src || !length || !(from==to || from==44100 || from==48000) ||
         !isfinite(to) || to<1 || to>UINT32_MAX || length>INT32_MAX ||
@@ -191,8 +197,7 @@ struct fir_stream *fir_create(const R *src,size_t length,double from,double to) 
     s->plot.source_taps=sourceLength;
     s->plot.prepared_taps=length;
     s->plot.source_rate=from;
-    size_t hop=512;
-    for (double threshold=88200; to>=threshold; threshold*=2) hop*=2;
+    size_t hop=fir_partition_frames(to);
     s->hop=hop;
     size_t n=2*hop, bins=hop+1;
     s->dryLength=hop+(s->peak[0]>s->peak[1] ? s->peak[0] : s->peak[1])+1;

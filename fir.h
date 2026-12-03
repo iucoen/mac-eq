@@ -3,6 +3,7 @@
 #include "fft-convolute.h"
 
 struct fir_stream;
+size_t fir_partition_frames(double playbackRate);
 // Source is a stereo pair of coefficients per frame. Mono loaders duplicate each tap.
 struct fir_stream *fir_create(const float64x2_t *source, size_t count,
                               double sourceRate, double playbackRate);
