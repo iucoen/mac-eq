@@ -89,7 +89,7 @@ static double gainStepDB(double value) {
 }
 static BOOL valid(struct EqualizerFilterParameter p) {
     return p.type >= PEAKING && p.type <= ALL_PASS && p.fc > 0 && p.fc <= 384000 &&
-           isfinite(p.gain) && fabs(p.gain) <= 120 && isfinite(p.q) && p.q >= .001 && p.q <= 1000;
+           isfinite(p.gain) && fabs(p.gain) <= 120 && EqualizerValidQ(p.q);
 }
 static BOOL readNumber(NSTextField *field,double *value) {
     NSScanner *scan = [NSScanner scannerWithString:field.stringValue];
@@ -493,22 +493,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     if (convolutionMode) [route setEQEnabled:eqEnabled.state==NSControlStateValueOn];
     parametric_eq_publish(&p,useEQ && !emptyImpulse);
 }
-// Keep each control attached to its DSP band. Move only its displayed row.
-- (void)layoutBandRows {
-    for (int i=0;i<Bands;i++) {
-        int row=0;
-        for (int j=0;j<Bands;j++) {
-            if (bands[j].fc<bands[i].fc || (bands[j].fc==bands[i].fc && j<i)) row++;
-        }
-        NSControl *controls[]={enabled[i],type[i],hz[i],q[i],gain[i],db[i]};
-        for (unsigned k=0;k<sizeof(controls)/sizeof(*controls);k++) {
-            NSControl *control=controls[k];
-            [control setFrameOrigin:NSMakePoint(NSMinX(control.frame),367-row*34)];
-        }
-    }
-}
 - (void)refreshEditor {
-    [self layoutBandRows];
     for (int i=0;fixedBand && i<Bands;i++) {
         fixedSliders[i].doubleValue=bands[i].gain;
         fixedValues[i].stringValue=[NSString stringWithFormat:@"%+.1f",bands[i].gain];

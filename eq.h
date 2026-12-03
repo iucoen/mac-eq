@@ -58,4 +58,5 @@ struct EqualizerPreset {
 void EqualizerLoadFilters(const struct EqualizerPreset *preset,
                           unsigned sample_rate,
                           struct BiQuadIIRFilter *filters);
+bool EqualizerValidQ(float q);
 int EqualizerLoadPreset(struct EqualizerPreset *preset, FILE *inf, bool enabled[MAX_EQ_FILTERS]);

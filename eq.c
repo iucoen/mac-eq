@@ -127,6 +127,11 @@ ParseFilterType(const char *str)
   return 0;
 }
 
+bool EqualizerValidQ(float q)
+{
+  return isfinite(q) && q >= .001f && q <= 1000;
+}
+
 static const char whitespace[] = " \t\r\n";
 
 static int
@@ -169,8 +174,11 @@ ParseFilterParams(struct EqualizerFilterParameter *filter, char *params, bool *e
     skip_token("dB");
 
     skip_token("Q");
-    if (!token || sscanf(token, "%f", &filter->q) != 1) {
-      return -1;
+    char *end = NULL;
+    filter->q = token ? strtof(token, &end) : 0;
+    if (!token || *end || !EqualizerValidQ(filter->q)) {
+      if (*enabled) return -1;
+      filter->q = 1.41f;
     }
   } else {
     filter->gain = 0;
