@@ -23,6 +23,21 @@ static void caption(NSString *text, NSPoint point, CGFloat alignment) {
 // Both modes reserve the same top panel and use identical axis margins.
 enum { responseLimitDB=12, responseGridStepDB=3 };
 
+static void drawHeadroomCeiling(NSRect plot, double preamp, BOOL clippingRisk) {
+    double db=-preamp;
+    CGFloat y=NSMidY(plot)+NSHeight(plot)*db/(2*responseLimitDB);
+    y=fmax(NSMinY(plot)+0.5,fmin(NSMaxY(plot)-0.5,y));
+    NSBezierPath *marker=[NSBezierPath bezierPath];
+    CGFloat dash[]={1,3};
+    [marker setLineDash:dash count:2 phase:0];
+    [marker moveToPoint:NSMakePoint(NSMinX(plot),y)];
+    [marker lineToPoint:NSMakePoint(NSMaxX(plot),y)];
+    marker.lineWidth=1;
+    [(clippingRisk ? NSColor.systemRedColor : NSColor.secondaryLabelColor) setStroke];
+    [marker stroke];
+    if (db > responseLimitDB)
+        caption([NSString stringWithFormat:@"↑ %+.1f dB",db],NSMakePoint(NSMaxX(plot)-3,y-15),1);
+}
 static NSRect frequencyPlot(NSRect bounds) {
     return NSMakeRect(NSMinX(bounds)+54,NSMaxY(bounds)-FrequencyPanelHeight+35,
                       NSWidth(bounds)-76,FrequencyPanelHeight-60);
@@ -45,10 +60,12 @@ static NSRect frequencyPlot(NSRect bounds) {
     }
     [samples sortUsingSelector:@selector(compare:)];
     const double lo=-responseLimitDB, hi=responseLimitDB;
+    BOOL clippingRisk=NO;
     NSPoint points[641+MAX_EQ_FILTERS];
     for(NSUInteger i=0;i<samples.count;i++) {
         double f=samples[i].doubleValue;
         double db=responseDB(stages,_preset.num_filters,f,rate);
+        if (_eqEnabled && db+_preset.preamp>1e-8) clippingRisk=YES;
         points[i]=NSMakePoint(NSMinX(plot)+plot.size.width*log10(f/20)/3,db);
     }
     NSBezierPath *grid=[NSBezierPath bezierPath];
@@ -78,6 +95,7 @@ static NSRect frequencyPlot(NSRect bounds) {
         if(i) [line lineToPoint:p]; else [line moveToPoint:p];
     }
     [NSColor.controlAccentColor setStroke]; line.lineWidth=2; [line stroke];
+    drawHeadroomCeiling(plot,_preset.preamp,clippingRisk);
     [NSGraphicsContext restoreGraphicsState];
 }
 @end
@@ -121,11 +139,14 @@ static double meanMagnitudeDB(double leftDB, double rightDB) {
         BOOL delay=chart==1;
         NSRect plot=NSOffsetRect(frequencyPlot(self.bounds),0,delay ? -FrequencyPanelHeight : 0);
         double low=delay?0:-responseLimitDB, high=delay?1:responseLimitDB;
+        double preamp=p->bypass_db+_bypassTrimDB;
+        BOOL clippingRisk=NO;
         NSPoint points[FIRPlotPoints];
         for(int i=0;i<FIRPlotPoints;i++) {
             double values[2];
             for(int ch=0;ch<2;ch++) {
                 values[ch]=delay ? p->delay_ms[i][ch] : p->gain_db[i][ch]-(p->bypass_db+_bypassTrimDB);
+                if (!delay && _eqEnabled && values[ch]+preamp>1e-8) clippingRisk=YES;
                 if (delay && isfinite(values[ch])) {
                     low=fmin(low,values[ch]); high=fmax(high,values[ch]);
                 }
@@ -171,6 +192,7 @@ static double meanMagnitudeDB(double leftDB, double rightDB) {
             connected=YES;
         }
         [NSColor.controlAccentColor setStroke]; path.lineWidth=2; [path stroke];
+        if (!delay) drawHeadroomCeiling(plot,preamp,clippingRisk);
         [NSGraphicsContext restoreGraphicsState];
     }
 }

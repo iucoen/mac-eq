@@ -482,6 +482,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     bypassLabel.stringValue=convolutionMode && eqEnabled.state==NSControlStateValueOn ? @"Bypass (dB)" : @"Preamp (dB)";
     response.preset=p;
     BOOL useEQ=eqEnabled.state==NSControlStateValueOn;
+    response.eqEnabled=firPlots.eqEnabled=useEQ;
     if (menuEQ.state!=eqEnabled.state) {
         if (statusMenuOpen) menuEQ.animator.state=eqEnabled.state;
         else menuEQ.state=eqEnabled.state;
@@ -1346,15 +1347,23 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     biquadDrafts=[NSMutableDictionary dictionary];
     biquadNames=[NSMutableDictionary dictionary];
     bandTable=[NSMutableArray array];
-    int columns[]={20,75,211,353,573};
+    const CGFloat bandWidth=36;
+    int columns[]={20,63,211,353,573};
     NSArray *headers=@[@"Band",@"Filter",@"Hz",@"Gain (dB)",@"Q"];
-    for (int i=0;i<5;i++) [bandTable addObject:label(v,headers[i],NSMakeRect(columns[i],402,MIN(105,630-columns[i]),20))];
+    for (int i=0;i<5;i++) {
+        CGFloat width=i==0 ? bandWidth : MIN(105,630-columns[i]);
+        NSTextField *heading=label(v,headers[i],NSMakeRect(columns[i],402,width,20));
+        if (i==0) heading.alignment=NSTextAlignmentCenter;
+        [bandTable addObject:heading];
+    }
     for (int i=0;i<Bands;i++) {
         int y=367-i*34;
         bands[i]=(struct EqualizerFilterParameter){PEAKING,fixedFrequencies[i],0,1.41f}; active[i]=NO;
         enabled[i]=[NSButton checkboxWithTitle:@"" target:self action:@selector(commit:)];
-        enabled[i].frame=NSMakeRect(20,y,52,25); [v addSubview:enabled[i]];
-        type[i]=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(72,y,126,26)];
+        [enabled[i] sizeToFit];
+        [enabled[i] setFrameOrigin:NSMakePoint(round(columns[0]+(bandWidth-NSWidth(enabled[i].frame))/2),
+                                              round(y+(25-NSHeight(enabled[i].frame))/2))]; [v addSubview:enabled[i]];
+        type[i]=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(60,y,138,26)];
         [type[i] addItemsWithTitles:types()]; type[i].target=self; type[i].action=@selector(commit:); [v addSubview:type[i]];
         hz[i]=number(v,NSMakeRect(204,y,84,24),self);
         gain[i]=slider(v,NSMakeRect(302,y,157,24),self);
