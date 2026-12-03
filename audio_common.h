@@ -20,6 +20,8 @@ typedef struct FIRSwap {
 typedef struct {
     double rate;
     atomic_bool badLayout;
+    atomic_uint inputGapBlocks;
+    size_t mismatchedFrames;
     struct fir_stream *fir;
     _Atomic(FIRSwap *) pending, retired;
     FIRSwap *transition;
@@ -81,20 +83,36 @@ static inline OSStatus render(AudioObjectID device, const AudioTimeStamp *now,
 {
     (void)device; (void)now; (void)inputTime; (void)outputTime;
     Engine *engine = context;
-    // Aggregate subdevice inputs come first. The single stereo tap is last.
-    if (in && in->mNumberBuffers && out && out->mNumberBuffers == 1) {
-        const AudioBuffer *src = &in->mBuffers[in->mNumberBuffers - 1];
-        AudioBuffer *dst = &out->mBuffers[0];
-        if (src->mData && dst->mData && src->mNumberChannels == 2 &&
-            dst->mNumberChannels == 2 && src->mDataByteSize == dst->mDataByteSize &&
-            dst->mDataByteSize % (2 * sizeof(float)) == 0) {
-            size_t frames=dst->mDataByteSize/(2*sizeof(float));
-            const float *input=src->mData;
-            renderEQ(engine,input,dst->mData,frames);
-            parametric_eq_process(dst->mData,dst->mData,frames,engine->rate);
-            output_volume_apply(dst->mData,frames,engine->rate);
-            return noErr;
+    const size_t stride=2*sizeof(float);
+    AudioBuffer *dst=out && out->mNumberBuffers==1 ? &out->mBuffers[0] : NULL;
+    if (dst && dst->mNumberChannels==2 && dst->mDataByteSize%stride==0) {
+        size_t frames=dst->mDataByteSize/stride;
+        if (!frames || !dst->mData) return noErr;
+        // The stereo tap is last, after any aggregate subdevice inputs.
+        const AudioBuffer *src=in && in->mNumberBuffers ? &in->mBuffers[in->mNumberBuffers-1] : NULL;
+        bool present=src && src->mData && src->mDataByteSize;
+        bool stereo=present && src->mNumberChannels==2 && src->mDataByteSize%stride==0;
+        size_t available=stereo ? MIN(frames,src->mDataByteSize/stride) : 0;
+        // Idle taps may supply no input indefinitely. Recover only from a
+        // sustained mismatch in nonempty buffers (one second of DAC time).
+        if (present && (!stereo || src->mDataByteSize!=dst->mDataByteSize)) {
+            engine->mismatchedFrames+=frames;
+            if (engine->mismatchedFrames>=engine->rate) atomic_store(&engine->badLayout,true);
+        } else engine->mismatchedFrames=0;
+        float *output=dst->mData;
+        if (available) renderEQ(engine,src->mData,output,available);
+        if (available<frames) {
+            static const float silence[512*2]={0};
+            atomic_fetch_add_explicit(&engine->inputGapBlocks,1,memory_order_relaxed);
+            for (size_t offset=available;offset<frames;) {
+                size_t n=MIN(frames-offset,512);
+                renderEQ(engine,silence,output+2*offset,n);
+                offset+=n;
+            }
         }
+        parametric_eq_process(output,output,frames,engine->rate);
+        output_volume_apply(output,frames,engine->rate);
+        return noErr;
     }
     for (UInt32 i = 0; out && i < out->mNumberBuffers; i++)
         if (out->mBuffers[i].mData)

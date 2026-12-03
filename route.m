@@ -285,6 +285,8 @@ static void disposeSwaps(FIRSwap *swap) {
             [NSException raise:@"AudioError" format:@"Requested %.0f Hz; tap %.0f, DAC %.0f, renderer %.0f.",requested,input.mSampleRate,nominalRate(device),f.mSampleRate];
         engine.rate = requested;
         engine.fir=impulse ? [impulse newStreamAtRate:requested] : NULL;
+        engine.mismatchedFrames=0;
+        atomic_store(&engine.inputGapBlocks,0);
         atomic_store(&engine.badLayout,false);
         destination = device;
         check(AudioDeviceCreateIOProcID(playback,render,&engine,&proc),@"Register renderer");
@@ -305,6 +307,8 @@ static void disposeSwaps(FIRSwap *swap) {
     }
 }
 - (BOOL)healthy {
+    unsigned gaps=atomic_exchange(&engine.inputGapBlocks,0);
+    if (gaps) NSLog(@"mac-eq: filled missing tap input in %u playback blocks since last check",gaps);
     UInt32 alive = 0;
     double rate = 0;
     pid_t owner = -1;

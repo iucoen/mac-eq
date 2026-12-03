@@ -768,6 +768,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     double oldPosition=volume.doubleValue;
     double priorRate=[route runningRate];
     releaseButton.enabled=rates.enabled=NO;
+    if (recovering) NSLog(@"mac-eq: restarting unhealthy playback route for DAC %@",choice);
     NSNumber *retryGain=(recovering || rate) ? @(oldPosition) : nil;
     muteButton.enabled=volume.enabled=NO;
     busy=YES;
