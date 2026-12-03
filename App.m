@@ -1361,9 +1361,9 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     biquadDrafts=[NSMutableDictionary dictionary];
     biquadNames=[NSMutableDictionary dictionary];
     bandTable=[NSMutableArray array];
-    int columns[]={20,75,211,311,440};
-    NSArray *headers=@[@"Band",@"Filter",@"Hz",@"Q",@"Gain (dB)"];
-    for (int i=0;i<5;i++) [bandTable addObject:label(v,headers[i],NSMakeRect(columns[i],402,105,20))];
+    int columns[]={20,75,211,353,573};
+    NSArray *headers=@[@"Band",@"Filter",@"Hz",@"Gain (dB)",@"Q"];
+    for (int i=0;i<5;i++) [bandTable addObject:label(v,headers[i],NSMakeRect(columns[i],402,MIN(105,630-columns[i]),20))];
     for (int i=0;i<Bands;i++) {
         int y=367-i*34;
         bands[i]=(struct EqualizerFilterParameter){PEAKING,fixedFrequencies[i],0,1.41f}; active[i]=NO;
@@ -1372,10 +1372,10 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         type[i]=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(72,y,126,26)];
         [type[i] addItemsWithTitles:types()]; type[i].target=self; type[i].action=@selector(commit:); [v addSubview:type[i]];
         hz[i]=number(v,NSMakeRect(204,y,84,24),self);
-        q[i]=number(v,NSMakeRect(302,y,66,24),self);
-        gain[i]=slider(v,NSMakeRect(389,y,157,24),self);
-        db[i]=number(v,NSMakeRect(554,y,76,24),self);
-        for (NSControl *c in @[enabled[i],type[i],hz[i],q[i],gain[i],db[i]]) { c.tag=i; [bandTable addObject:c]; }
+        gain[i]=slider(v,NSMakeRect(302,y,157,24),self);
+        db[i]=number(v,NSMakeRect(467,y,76,24),self);
+        q[i]=number(v,NSMakeRect(564,y,66,24),self);
+        for (NSControl *c in @[enabled[i],type[i],hz[i],gain[i],db[i],q[i]]) { c.tag=i; [bandTable addObject:c]; }
         hz[i].delegate=q[i].delegate=db[i].delegate=self;
     }
     fixedEditor=[[NSView alloc] initWithFrame:NSMakeRect(20,80,610,320)];
