@@ -125,7 +125,7 @@ static void disposeSwaps(FIRSwap *swap) {
     self.impulsePlot=plot;
     impulse=candidate;
 }
-- (void)stopPlayback {
+- (void)stopRenderer {
     if (proc) {
         AudioDeviceStop(playback,proc);
         AudioDeviceDestroyIOProcID(playback,proc);
@@ -136,6 +136,10 @@ static void disposeSwaps(FIRSwap *swap) {
     engine.fir=NULL;
     if (playback) AudioHardwareDestroyAggregateDevice(playback);
     playback = 0;
+    output_dsp_reset();
+}
+- (void)stopPlayback {
+    [self stopRenderer];
     if (destination) {
         pid_t owner = -1;
         if (!get(destination,kAudioDevicePropertyHogMode,kAudioObjectPropertyScopeGlobal,sizeof(owner),&owner) && owner==getpid()) {
@@ -146,7 +150,6 @@ static void disposeSwaps(FIRSwap *swap) {
         destination = 0;
         [self setEndpointClock:anchor];
     }
-    output_dsp_reset();
 }
 - (void)close {
     @try { [self stopPlayback]; } @catch (NSException *e) { NSLog(@"%@",e.reason); }
@@ -242,7 +245,9 @@ static void disposeSwaps(FIRSwap *swap) {
     [self prepare];
     NSString *uid = stringProperty(device,kAudioDevicePropertyDeviceUID);
     AudioStreamBasicDescription f = {0};
-    [self stopPlayback];
+    BOOL changingRate = rate>0 && destination==device && hogOwner(device)==getpid();
+    if (changingRate) [self stopRenderer];
+    else [self stopPlayback];
     @try {
         pid_t owner = hogOwner(device);
         if (owner != -1 && owner != getpid())
@@ -251,7 +256,7 @@ static void disposeSwaps(FIRSwap *swap) {
         destination = device;
         if (hogOwner(device)!=getpid()) [NSException raise:@"AudioError" format:@"Could not acquire exclusive access to the DAC."];
 
-        double position=captureVolume(device,&settings);
+        double position=changingRate ? override.doubleValue : captureVolume(device,&settings);
         matchRate(device,requested);
         configureInt32(device,requested,&settings);
         NSData *data=physicalFormats(settings.stream);
@@ -265,7 +270,7 @@ static void disposeSwaps(FIRSwap *swap) {
             }
         }
         _rateRanges=[ranges copy];
-        [self setEndpointClock:uid];
+        if (!changingRate) [self setEndpointClock:uid];
         matchRate(endpoint,requested);
         [self refreshTap];
         NSString *tapUID = stringProperty(tap,kAudioTapPropertyUID);

@@ -46,8 +46,10 @@ static void configureInt32(AudioObjectID dev, double rate, DACSettings *s) {
     check(AudioObjectGetPropertyDataSize(dev,&a,0,NULL,&bytes),@"Count DAC output streams");
     if (bytes!=sizeof(AudioObjectID)) [NSException raise:@"AudioError" format:@"A single stereo DAC output stream is required."];
     check(AudioObjectGetPropertyData(dev,&a,0,NULL,&bytes,&s->stream),@"Read DAC output stream");
-    check(get(s->stream,kAudioStreamPropertyPhysicalFormat,kAudioObjectPropertyScopeGlobal,sizeof(s->previous),&s->previous),@"Read physical PCM format");
-    if (isInt32Stereo(s->previous,rate)) return;
+    AudioStreamBasicDescription current={0};
+    check(get(s->stream,kAudioStreamPropertyPhysicalFormat,kAudioObjectPropertyScopeGlobal,sizeof(current),&current),@"Read physical PCM format");
+    if (!s->previous.mFormatID) s->previous=current;
+    if (isInt32Stereo(current,rate)) return;
     NSData *data=physicalFormats(s->stream);
     const AudioStreamRangedDescription *formats=data.bytes;
     for (unsigned i=0;i<data.length/sizeof(*formats);i++) {
