@@ -163,6 +163,13 @@ static BOOL readNumber(NSTextField *field,double *value) {
     NSTextField *hz[Bands], *q[Bands], *db[Bands], *preampField, *status;
     struct EqualizerFilterParameter bands[Bands];
     BOOL active[Bands], busy;
+    NSView *shelfEditor;
+    NSButton *shelfOn[2];
+    NSTextField *shelfHz[2], *shelfDB[2], *shelfQ[2];
+    NSSlider *shelfGain[2];
+    struct EqualizerFilterParameter shelfBands[2];
+    NSDictionary *manualShelves;
+    double shelfTrim, bypassReference;
     float preamp;
     BOOL useImpulseReference;
     Route *route;
@@ -474,12 +481,85 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     else if (levelDB==-INFINITY) volumeText.stringValue=@"−∞ dB";
     else volumeText.stringValue=[NSString stringWithFormat:@"%.0f%%",100*position];
 }
+- (NSDictionary *)shelfSettings {
+    NSMutableArray *rows=[NSMutableArray array];
+    for (int i=0;i<2;i++)
+        [rows addObject:@{@"on":@(shelfOn[i].state==NSControlStateValueOn), @"hz":@(shelfBands[i].fc),
+            @"gain":@(shelfBands[i].gain), @"q":@(shelfBands[i].q)}];
+    return @{@"rows":rows, @"trim":@(shelfTrim), @"referenceOffset":@(bypassTrimDB)};
+}
+- (void)syncShelfSlider:(NSInteger)i {
+    double gainDB=shelfBands[i].gain;
+    shelfGain[i].minValue=fmin(-24,gainDB);
+    shelfGain[i].maxValue=fmax(24,gainDB);
+    shelfGain[i].doubleValue=gainDB;
+}
+- (void)refreshShelfFields {
+    for (int i=0;i<2;i++) {
+        [self syncShelfSlider:i];
+        shelfHz[i].integerValue=shelfBands[i].fc;
+        shelfDB[i].stringValue=[NSString stringWithFormat:@"%g",shelfBands[i].gain];
+        shelfQ[i].stringValue=[NSString stringWithFormat:@"%g",shelfBands[i].q];
+    }
+}
+- (void)loadShelfSettings:(NSDictionary *)settings {
+    NSArray *rows=settings[@"rows"];
+    shelfTrim=[settings[@"trim"] doubleValue];
+    bypassTrimDB=[settings[@"referenceOffset"] doubleValue];
+    for (int i=0;i<2;i++) {
+        struct EqualizerFilterParameter p={i ? HIGH_SHELF : LOW_SHELF,i ? 4300 : 105,0,i ? .42f : .7f};
+        NSDictionary *row=rows.count==2 ? rows[i] : nil;
+        if (row) {
+            struct EqualizerFilterParameter saved={p.type,[row[@"hz"] unsignedIntValue],[row[@"gain"] floatValue],[row[@"q"] floatValue]};
+            if (valid(saved)) p=saved;
+            else row=nil;
+        }
+        shelfBands[i]=p;
+        shelfOn[i].state=[row[@"on"] boolValue];
+    }
+    [self refreshShelfFields];
+}
+- (BOOL)updateShelfField:(NSTextField *)field {
+    NSInteger i=field.tag;
+    double value;
+    if (!readNumber(field,&value)) return NO;
+    struct EqualizerFilterParameter band=shelfBands[i];
+    if (field==shelfHz[i]) {
+        if (value<1 || value>384000 || floor(value)!=value) return NO;
+        band.fc=(unsigned)value;
+    } else if (field==shelfQ[i]) band.q=value;
+    else band.gain=value;
+    if (!valid(band)) return NO;
+    shelfBands[i]=band;
+    [self syncShelfSlider:i];
+    return YES;
+}
+- (BOOL)isShelfField:(NSControl *)field {
+    NSInteger i=field.tag;
+    return i>=0 && i<2 && (field==shelfHz[i] || field==shelfDB[i] || field==shelfQ[i]);
+}
+- (void)editShelf:(NSControl *)sender {
+    NSInteger i=sender.tag;
+    if (sender==shelfGain[i]) {
+        shelfBands[i].gain=sender.doubleValue;
+        shelfDB[i].stringValue=[NSString stringWithFormat:@"%.2f",shelfBands[i].gain];
+    } else if ([self isShelfField:sender]) {
+        if (![self updateShelfField:(NSTextField *)sender]) NSBeep();
+        [self refreshShelfFields];
+    }
+    [self publish];
+}
 - (void)publish {
     struct EqualizerPreset p = {.preamp=preamp};
     BOOL emptyImpulse=convolutionMode && !lastImpulse;
     if (emptyImpulse) p.preamp=fmin(0,preamp);
     for (int i=0;i<Bands;i++) if (active[i]) p.filters[p.num_filters++] = bands[i];
-    bypassLabel.stringValue=convolutionMode && eqEnabled.state==NSControlStateValueOn ? @"Bypass (dB)" : @"Preamp (dB)";
+    if (convolutionMode && !emptyImpulse) {
+        p=(struct EqualizerPreset){.preamp=shelfTrim};
+        for (int i=0;i<2;i++) if (shelfOn[i].state) p.filters[p.num_filters++]=shelfBands[i];
+        firPlots.shelves=p;
+    }
+    bypassLabel.stringValue=@"Preamp (dB)";
     response.preset=p;
     BOOL useEQ=eqEnabled.state==NSControlStateValueOn;
     response.eqEnabled=firPlots.eqEnabled=useEQ;
@@ -557,6 +637,10 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
 }
 - (void)controlTextDidChange:(NSNotification *)note {
     NSTextField *field = note.object;
+    if ([self isShelfField:field]) {
+        if ([self updateShelfField:field]) [self publish];
+        return;
+    }
     double value;
     if (!readNumber(field,&value)) return;
     if ((field==preampField || field==bypassValue) && value>0) return;
@@ -587,7 +671,10 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     parametricConfigured=YES;
     [self publish];
 }
-- (void)controlTextDidEndEditing:(NSNotification *)note { [self commit:note.object]; }
+- (void)controlTextDidEndEditing:(NSNotification *)note {
+    if ([self isShelfField:note.object]) [self editShelf:note.object];
+    else [self commit:note.object];
+}
 - (void)slide:(NSSlider *)sender {
     if (fixedBand && sender!=preampSlider) {
         NSInteger i=sender.tag;
@@ -739,7 +826,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
 - (NSDictionary *)presetSnapshot {
     if (convolutionMode) {
         NSDictionary *impulse=[lastImpulse snapshot];
-        return impulse ? @{@"impulse":impulse, @"filename":impulseTitle ?: @""} : nil;
+        return impulse ? @{@"impulse":impulse, @"filename":impulseTitle ?: @"", @"shelves":[self shelfSettings]} : nil;
     }
     return [self biquadSnapshot];
 }
@@ -952,6 +1039,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         manualImpulse=lastImpulse;
         manualImpulseTitle=impulseTitle;
         manualBypass=preamp;
+        manualShelves=[self shelfSettings];
     } else manualBands[[self presetNamespace]]=[self biquadSnapshot];
 }
 - (void)selectManual {
@@ -1115,11 +1203,11 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
 - (void)updateBypassGain {
     NSData *data=firPlots.plot;
     if (data.length!=sizeof(struct fir_plot)) return;
-    const struct fir_plot *p=data.bytes;
     preamp=bypassSlider.doubleValue;
-    bypassTrimDB=preamp-p->bypass_db;
+    shelfTrim=preamp-bypassReference;
     firPlots.bypassTrimDB=bypassTrimDB;
     [route setBypassTrimDB:bypassTrimDB];
+    [self publish];
 }
 - (void)adjustBypass:(NSSlider *)sender {
     sender.doubleValue=gainStepDB(sender.doubleValue);
@@ -1138,21 +1226,24 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         return;
     }
     const struct fir_plot *p=data.bytes;
+    bypassReference=fmin(0,p->bypass_db+bypassTrimDB);
+    bypassTrimDB=bypassReference-p->bypass_db;
     if (useImpulseReference) {
-        preamp=gainStepDB(p->bypass_db);
+        preamp=gainStepDB(bypassReference+shelfTrim);
         useImpulseReference=NO;
     }
     bypassSlider.minValue=fmin(preamp,fmin(-24,floor(fmin(0,p->bypass_db)*10)/10-12));
     bypassSlider.maxValue=0;
     bypassSlider.doubleValue=preamp;
     [self adjustBypass:bypassSlider];
-    tapInfo.stringValue=[NSString stringWithFormat:@"Source: %zu taps at %g kHz   →   Prepared: %zu taps at %g kHz",
-                         p->source_taps,p->source_rate/1000,p->prepared_taps,p->rate/1000];
+    tapInfo.stringValue=[NSString stringWithFormat:@"Source: %zu taps at %g kHz   →   Prepared: %zu taps at %g kHz   ·   Bypass reference: %.1f dB",
+                         p->source_taps,p->source_rate/1000,p->prepared_taps,p->rate/1000,bypassReference];
 }
 - (void)updateEditorVisibility {
     for (NSView *control in editorControls) control.hidden=convolutionMode;
     for (NSView *control in bandTable) control.hidden=convolutionMode || fixedBand;
     fixedEditor.hidden=convolutionMode || !fixedBand;
+    shelfEditor.hidden=!convolutionMode;
     response.fixedBand=fixedBand;
     [mode selectItemAtIndex:convolutionMode ? ConvolutionIndex : (fixedBand ? FixedBandIndex : ParametricIndex)];
 }
@@ -1209,12 +1300,6 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         [window makeFirstResponder:nil];
     BOOL inheritLevel=convolutionMode && !wantsFIR && !parametricConfigured && !parametricName;
     BOOL enteringEmpty=wantsFIR && !convolutionMode && !cached && !url && !name;
-    if (inheritLevel || enteringEmpty) {
-        // Stage the incoming path before the callback can start its crossfade.
-        struct EqualizerPreset bypass=response.preset;
-        bypass.preamp=preamp;
-        parametric_eq_publish(&bypass,false);
-    }
     if (wantsFIR) [route setEQEnabled:eqEnabled.state==NSControlStateValueOn];
     eqEnabled.enabled=bypassValue.enabled=bypassSlider.enabled=NO;
     mode.enabled=load.enabled=save.enabled=presetMenu.enabled=NO;
@@ -1251,6 +1336,8 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
                 }
                 if (!wantsFIR) [self refreshEditor];
                 self->useImpulseReference=wantsFIR && (entry || url);
+                if (entry || url || manual || enteringEmpty)
+                    [self loadShelfSettings:manual ? self->manualShelves : entry[@"shelves"]];
                 if (candidate) self->lastImpulse=candidate;
                 if (manual || enteringEmpty) self->impulseTitle=self->manualImpulseTitle ?: @"Unity";
                 if (entry) self->impulseTitle=[entry[@"filename"] isKindOfClass:NSString.class] ? entry[@"filename"] : name;
@@ -1416,6 +1503,28 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     bypassValue=number(v,NSMakeRect(423,664,78,25),self);
     bypassValue.delegate=self;
     bypassLabel.hidden=bypassValue.hidden=bypassSlider.hidden=YES;
+    shelfEditor=[[NSView alloc] initWithFrame:NSMakeRect(NSMinX(response.frame),NSMinY(response.frame)-ShelfEditorHeight,NSWidth(response.frame),ShelfEditorHeight)];
+    [v addSubview:shelfEditor];
+    shelfEditor.hidden=YES;
+    label(shelfEditor,@"Hz",NSMakeRect(191,71,70,20));
+    label(shelfEditor,@"Gain (dB)",NSMakeRect(333,71,90,20));
+    label(shelfEditor,@"Q",NSMakeRect(553,71,45,20));
+    for (int i=0;i<2;i++) {
+        CGFloat y=43-30*i;
+        shelfOn[i]=[NSButton checkboxWithTitle:i ? @"High shelf" : @"Low shelf" target:self action:@selector(editShelf:)];
+        shelfOn[i].frame=NSMakeRect(0,y,125,24);
+        [shelfEditor addSubview:shelfOn[i]];
+        shelfHz[i]=number(shelfEditor,NSMakeRect(184,y,84,24),self);
+        shelfGain[i]=slider(shelfEditor,NSMakeRect(282,y,157,24),self);
+        shelfGain[i].accessibilityLabel=i ? @"High shelf gain" : @"Low shelf gain";
+        shelfDB[i]=number(shelfEditor,NSMakeRect(447,y,76,24),self);
+        shelfQ[i]=number(shelfEditor,NSMakeRect(544,y,66,24),self);
+        shelfHz[i].delegate=shelfDB[i].delegate=shelfQ[i].delegate=self;
+        for (NSControl *c in @[shelfOn[i],shelfHz[i],shelfGain[i],shelfDB[i],shelfQ[i]]) {
+            c.tag=i; c.action=@selector(editShelf:);
+        }
+    }
+    [self loadShelfSettings:nil];
     tapInfo=label(v,@"",NSMakeRect(20,52,610,22));
     tapInfo.hidden=YES;
     [v scrollPoint:NSMakePoint(0,830)];

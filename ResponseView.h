@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include "eq.h"
 
-enum { FrequencyPanelHeight = 220 };
+enum { FrequencyPanelHeight = 220, ShelfEditorHeight = 98 };
 
 @interface ResponseView : NSView
 @property(nonatomic) BOOL eqEnabled;
@@ -15,4 +15,5 @@ enum { FrequencyPanelHeight = 220 };
 @property(nonatomic) BOOL eqEnabled;
 @property(nonatomic,copy) NSData *plot;
 @property(nonatomic) double bypassTrimDB;
+@property(nonatomic) struct EqualizerPreset shelves;
 @end

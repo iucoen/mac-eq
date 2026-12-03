@@ -28,10 +28,10 @@ typedef struct {
 } Engine;
 
 static inline void renderEQPath(struct fir_stream *fir, const float *input, float *output,
-                                size_t frames, double rate, bool enabled, double trim)
+                                size_t frames, bool enabled, double trim)
 {
     if (fir) fir_process(fir,input,output,frames,enabled,trim);
-    else parametric_eq_process(input,output,frames,rate);
+    else memcpy(output,input,2*frames*sizeof(*output));
 }
 
 // Only the audio callback owns transition and fir while playback is running.
@@ -39,8 +39,6 @@ static inline void renderEQ(Engine *engine, const float *input, float *output, s
 {
     if (!engine->transition && atomic_load(&engine->pending)) {
         engine->transition=atomic_exchange(&engine->pending,NULL);
-        if (engine->transition && !engine->transition->stream && engine->fir)
-            parametric_eq_reset();
     }
     FIRSwap *swap=engine->transition;
     bool enabled=atomic_load(&engine->eqEnabled);
@@ -49,10 +47,9 @@ static inline void renderEQ(Engine *engine, const float *input, float *output, s
         float incoming[2*512];
         size_t n=MIN(frames,512);
         if (swap->stream || engine->fir)
-            renderEQPath(swap->stream,input,incoming,n,engine->rate,enabled,trim);
-        renderEQPath(engine->fir,input,output,n,engine->rate,enabled,trim);
-        // A rapid reversal can cancel an unstarted FIR. Advance the single
-        // parametric cascade only once in that case.
+            renderEQPath(swap->stream,input,incoming,n,enabled,trim);
+        renderEQPath(engine->fir,input,output,n,enabled,trim);
+        // A rapid reversal can cancel an unstarted FIR.
         if (!swap->stream && !engine->fir) swap->faded=swap->fadeLength;
         for (size_t i=0;(swap->stream || engine->fir) && i<n;i++) {
             if (swap->warmup) { --swap->warmup; continue; }
@@ -75,7 +72,7 @@ static inline void renderEQ(Engine *engine, const float *input, float *output, s
             swap=NULL;
         }
     }
-    if (frames) renderEQPath(engine->fir,input,output,frames,engine->rate,enabled,trim);
+    if (frames) renderEQPath(engine->fir,input,output,frames,enabled,trim);
 }
 
 static inline OSStatus render(AudioObjectID device, const AudioTimeStamp *now,
@@ -94,6 +91,7 @@ static inline OSStatus render(AudioObjectID device, const AudioTimeStamp *now,
             size_t frames=dst->mDataByteSize/(2*sizeof(float));
             const float *input=src->mData;
             renderEQ(engine,input,dst->mData,frames);
+            parametric_eq_process(dst->mData,dst->mData,frames,engine->rate);
             output_volume_apply(dst->mData,frames,engine->rate);
             return noErr;
         }

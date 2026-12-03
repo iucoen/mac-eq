@@ -2,7 +2,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 
-// Stereo Float32, interleaved L,R. Buffers are distinct and valid for this call.
+// Stereo Float32, interleaved L,R. Buffers may alias and are valid for this call.
 // frames can vary. Write 2 * frames floats. Keep history across calls.
 // Audio thread: avoid allocation, locks, logging and file I/O.
 void parametric_eq_process(const float *input, float *output, size_t frames, double sample_rate);

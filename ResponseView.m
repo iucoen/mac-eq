@@ -118,7 +118,7 @@ static double meanMagnitudeDB(double leftDB, double rightDB) {
         channels.accessibilityLabel=@"Plot channel";
         [channels sizeToFit];
         [channels setFrameOrigin:NSMakePoint((NSWidth(frame)-NSWidth(channels.frame))/2,
-                                            NSHeight(frame)-2*FrequencyPanelHeight-NSHeight(channels.frame)-6)];
+                                            NSHeight(frame)-2*FrequencyPanelHeight-ShelfEditorHeight-NSHeight(channels.frame)-6)];
         [self addSubview:channels];
     }
     return self;
@@ -129,23 +129,39 @@ static double meanMagnitudeDB(double leftDB, double rightDB) {
 - (void)setPlot:(NSData *)data {
     _plot=[data copy];
     self.needsDisplay=YES; }
+- (void)setShelves:(struct EqualizerPreset)shelves { _shelves=shelves; self.needsDisplay=YES; }
 - (void)setBypassTrimDB:(double)db { _bypassTrimDB=db; self.needsDisplay=YES; }
 - (void)drawRect:(NSRect)dirty {
     (void)dirty;
     if (_plot.length!=sizeof(struct fir_plot)) return;
     const struct fir_plot *p=_plot.bytes;
+    struct BiQuadIIRFilter stages[MAX_EQ_FILTERS];
+    EqualizerLoadFilters(&_shelves,(unsigned)p->rate,stages);
     NSInteger selection=channels.selectedSegment;
     for(int chart=0;chart<2;chart++) {
         BOOL delay=chart==1;
-        NSRect plot=NSOffsetRect(frequencyPlot(self.bounds),0,delay ? -FrequencyPanelHeight : 0);
+        NSRect plot=NSOffsetRect(frequencyPlot(self.bounds),0,delay ? -(FrequencyPanelHeight+ShelfEditorHeight) : 0);
         double low=delay?0:-responseLimitDB, high=delay?1:responseLimitDB;
-        double preamp=p->bypass_db+_bypassTrimDB;
+        double preamp=p->bypass_db+_bypassTrimDB+_shelves.preamp;
         BOOL clippingRisk=NO;
         NSPoint points[FIRPlotPoints];
         for(int i=0;i<FIRPlotPoints;i++) {
+            double f=p->frequency[i];
+            double correction=0;
+            if (!delay) correction=responseDB(stages,_shelves.num_filters,f,p->rate);
+            else {
+                double complex z=cexp(-2*M_PI*I*f/p->rate);
+                for (int j=0;j<_shelves.num_filters;j++) {
+                    const struct BiQuadIIRFilter *s=&stages[j];
+                    // Group delay in samples is the denominator phase slope minus the numerator phase slope.
+                    correction+=1000/p->rate*creal(z*(s->b1+2*z*s->b2)/(s->b0+z*(s->b1+z*s->b2))
+                                                -z*(s->a1+2*z*s->a2)/(1+z*(s->a1+z*s->a2)));
+                }
+            }
             double values[2];
             for(int ch=0;ch<2;ch++) {
                 values[ch]=delay ? p->delay_ms[i][ch] : p->gain_db[i][ch]-(p->bypass_db+_bypassTrimDB);
+                values[ch]+=correction;
                 if (!delay && _eqEnabled && values[ch]+preamp>1e-8) clippingRisk=YES;
                 if (delay && isfinite(values[ch])) {
                     low=fmin(low,values[ch]); high=fmax(high,values[ch]);
