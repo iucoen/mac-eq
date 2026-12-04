@@ -174,12 +174,20 @@ static double meanMagnitudeDB(double leftDB, double rightDB) {
             points[i]=NSMakePoint(plot.origin.x+plot.size.width*log10(fmax(20,p->frequency[i])/20)/3,value);
         }
         NSBezierPath *grid=[NSBezierPath bezierPath];
-        int divisions=delay ? 4 : 2*responseLimitDB/responseGridStepDB;
+        int divisions=2*responseLimitDB/responseGridStepDB;
+        if (delay) {
+            low=floor(low);
+            high=ceil(high);
+            divisions=(int)fmin(10,high-low);
+        }
         for(int j=0;j<=divisions;j++) {
-            CGFloat y=plot.origin.y+plot.size.height*j/divisions;
+            double tick=low+(high-low)*((double)j/divisions);
+            CGFloat y=plot.origin.y+plot.size.height*(tick-low)/(high-low);
             [grid moveToPoint:NSMakePoint(plot.origin.x,y)];
             [grid lineToPoint:NSMakePoint(NSMaxX(plot),y)];
-            caption(!delay && j==divisions/2 ? @"0 dB" : [NSString stringWithFormat:@"%.4g",low+(high-low)*j/divisions],NSMakePoint(plot.origin.x-5,y-6),1);
+            NSString *label=delay ? [NSString stringWithFormat:@"%.1f",tick==0 ? 0.0 : tick]
+                                  : (tick==0 ? @"0 dB" : [NSString stringWithFormat:@"%.4g",tick]);
+            caption(label,NSMakePoint(plot.origin.x-5,y-6),1);
         }
         for(NSNumber *tick in @[@20,@50,@100,@200,@500,@1000,@2000,@5000,@10000,@20000]) {
             double f=tick.doubleValue;
