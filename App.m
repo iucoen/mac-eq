@@ -1610,54 +1610,78 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     scroll.documentView=v;
     [window.contentView addSubview:scroll];
     editorControls=[NSMutableArray array];
-    label(v,@"Preset",NSMakeRect(215,483,48,22));
-    presetMenu=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(265,480,191,28)];
+    manualBands=[NSMutableDictionary dictionary];
+    biquadDrafts=[NSMutableDictionary dictionary];
+    biquadNames=[NSMutableDictionary dictionary];
+
+    label(v,@"USB DAC",NSMakeRect(20,795,65,22));
+    outputs=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(82,792,314,28)];
+    outputs.target=self; outputs.action=@selector(choose:); [v addSubview:outputs];
+    rates=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(402,792,109,28)];
+    rates.enabled=NO; rates.target=self; rates.action=@selector(chooseRate:);
+    [rates setAccessibilityLabel:@"Sample rate"];
+    [v addSubview:rates];
+    releaseButton=[NSButton buttonWithTitle:@"Release DAC" target:self action:@selector(releaseDAC:)];
+    releaseButton.frame=NSMakeRect(517,792,113,28);
+    releaseButton.enabled=NO;
+    [v addSubview:releaseButton];
+
+    label(v,@"Volume",NSMakeRect(20,751,110,22));
+    volume=[NSSlider sliderWithValue:1 minValue:0 maxValue:1 target:self action:@selector(adjustVolume:)];
+    volume.frame=NSMakeRect(138,751,281,24);
+    volume.continuous=YES;
+    [v addSubview:volume];
+    volumeText=label(v,@"",NSMakeRect(437,751,105,22));
+    muteButton=[NSButton checkboxWithTitle:@"Mute" target:self action:@selector(toggleMute:)];
+    muteButton.frame=NSMakeRect(530,750,105,25);
+    [v addSubview:muteButton];
+    beforeMute=volume.doubleValue;
+    muteButton.enabled=volume.enabled=NO;
+
+    label(v,@"EQ mode",NSMakeRect(20,708,60,22));
+    mode=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(80,705,128,28)];
+    [mode addItemsWithTitles:@[@"Fixed Band",@"Parametric",@"Convolution"]];
+    [mode selectItemAtIndex:ParametricIndex];
+    mode.target=self; mode.action=@selector(changeImpulse:); [v addSubview:mode];
+    label(v,@"Preset",NSMakeRect(215,708,48,22));
+    presetMenu=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(265,705,191,28)];
     presetMenu.menu.autoenablesItems=NO;
     presetMenu.target=self; presetMenu.action=@selector(selectPreset:);
     [v addSubview:presetMenu];
     save=[NSButton buttonWithTitle:@"Save" target:self action:@selector(savePreset:)];
-    save.frame=NSMakeRect(460,480,96,28); [v addSubview:save];
-    rates=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(402,567,109,28)];
-    rates.enabled=NO; rates.target=self; rates.action=@selector(chooseRate:);
-    [rates setAccessibilityLabel:@"Sample rate"];
-    [v addSubview:rates];
-    label(v,@"Volume",NSMakeRect(20,526,110,22));
-    volume=[NSSlider sliderWithValue:1 minValue:0 maxValue:1 target:self action:@selector(adjustVolume:)];
-    volume.frame=NSMakeRect(138,526,281,24);
-    volume.continuous=YES;
-    [v addSubview:volume];
-    volumeText=label(v,@"",NSMakeRect(437,526,105,22));
-    muteButton=[NSButton checkboxWithTitle:@"Mute" target:self action:@selector(toggleMute:)];
-    muteButton.frame=NSMakeRect(530,525,105,25);
-    [v addSubview:muteButton];
-    beforeMute=volume.doubleValue;
-    muteButton.enabled=volume.enabled=NO;
-    label(v,@"USB DAC",NSMakeRect(20,570,65,22));
-    outputs=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(82,567,314,28)];
-    outputs.target=self; outputs.action=@selector(choose:); [v addSubview:outputs];
-    releaseButton=[NSButton buttonWithTitle:@"Release DAC" target:self action:@selector(releaseDAC:)];
-    releaseButton.frame=NSMakeRect(517,567,113,28);
-    releaseButton.enabled=NO;
-    [v addSubview:releaseButton];
+    save.frame=NSMakeRect(460,705,96,28); [v addSubview:save];
     load=[NSButton buttonWithTitle:@"Load…" target:self action:@selector(loadPreset:)];
-    load.frame=NSMakeRect(558,480,72,28); [v addSubview:load];
-    [editorControls addObject:label(v,@"Preamp (dB)",NSMakeRect(20,440,115,24))];
-    preampSlider=slider(v,NSMakeRect(138,441,229,24),self);
-    preampField=number(v,NSMakeRect(375,439,78,25),self); preampField.delegate=self;
+    load.frame=NSMakeRect(558,705,72,28); [v addSubview:load];
+
+    [editorControls addObject:label(v,@"Preamp (dB)",NSMakeRect(20,665,115,24))];
+    preampSlider=slider(v,NSMakeRect(138,666,229,24),self);
+    preampField=number(v,NSMakeRect(375,664,78,25),self); preampField.delegate=self;
     [editorControls addObjectsFromArray:@[preampField,preampSlider]];
+    bypassLabel=label(v,@"Bypass (dB)",NSMakeRect(20,665,110,24));
+    bypassSlider=[NSSlider sliderWithValue:0 minValue:-12 maxValue:0 target:self action:@selector(adjustBypass:)];
+    bypassSlider.frame=NSMakeRect(138,666,229,24);
+    bypassSlider.continuous=YES;
+    [v addSubview:bypassSlider];
+    bypassValue=number(v,NSMakeRect(375,664,78,25),self);
+    bypassValue.delegate=self;
+    bypassLabel.hidden=bypassValue.hidden=bypassSlider.hidden=YES;
     softwareEQ=YES;
     eqControl=[NSSegmentedControl segmentedControlWithLabels:@[@"Off",@"On",@"Device"]
         trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(chooseEQState:)];
-    eqControl.frame=NSMakeRect(465,438,165,28);
+    eqControl.frame=NSMakeRect(465,663,165,28);
     eqControl.accessibilityLabel=@"EQ processing";
     [eqControl setToolTip:@"Apply software EQ" forSegment:EQOn];
     [eqControl setToolTip:@"Bypass software EQ and retain preamp gain" forSegment:EQOff];
     [eqControl setToolTip:@"Offload this preset to the DAC" forSegment:EQDevice];
     [eqControl setEnabled:NO forSegment:EQDevice];
     [v addSubview:eqControl];
-    manualBands=[NSMutableDictionary dictionary];
-    biquadDrafts=[NSMutableDictionary dictionary];
-    biquadNames=[NSMutableDictionary dictionary];
+
+    response=[[ResponseView alloc] initWithFrame:NSMakeRect(20,429,610,FrequencyPanelHeight)];
+    [v addSubview:response];
+    [editorControls addObject:response];
+    firPlots=[[FIRPlotsView alloc] initWithFrame:NSMakeRect(NSMinX(response.frame),78,NSWidth(response.frame),NSMaxY(response.frame)-78)];
+    firPlots.hidden=YES; [v addSubview:firPlots];
+
     bandTable=[NSMutableArray array];
     const CGFloat bandWidth=36;
     int columns[]={20,63,211,353,573};
@@ -1686,6 +1710,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         for (NSControl *c in @[enabled[i],type[i],hz[i],gain[i],db[i],q[i]]) { c.tag=i; [bandTable addObject:c]; }
         hz[i].delegate=q[i].delegate=db[i].delegate=self;
     }
+
     fixedEditor=[[NSView alloc] initWithFrame:NSMakeRect(20,80,610,320)];
     [v addSubview:fixedEditor]; fixedEditor.hidden=YES;
     for (int tick=-12;tick<=12;tick+=3) {
@@ -1706,30 +1731,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         fixedValues[i]=label(fixedEditor,@"0.0",NSMakeRect(x-25,299,50,19));
         fixedValues[i].alignment=NSTextAlignmentCenter;
     }
-    status=label(v,@"Starting audio…",NSMakeRect(20,10,610,42));
-    status.maximumNumberOfLines=2;
-    for (NSView *control in v.subviews) {
-        NSPoint origin=control.frame.origin;
-        if (origin.y>=430) [control setFrameOrigin:NSMakePoint(origin.x,origin.y+225)];
-    }
-    response=[[ResponseView alloc] initWithFrame:NSMakeRect(20,429,610,FrequencyPanelHeight)];
-    [v addSubview:response];
-    [editorControls addObject:response];
-    firPlots=[[FIRPlotsView alloc] initWithFrame:NSMakeRect(NSMinX(response.frame),78,NSWidth(response.frame),NSMaxY(response.frame)-78)];
-    firPlots.hidden=YES; [v addSubview:firPlots];
-    label(v,@"EQ mode",NSMakeRect(20,708,60,22));
-    mode=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(80,705,128,28)];
-    [mode addItemsWithTitles:@[@"Fixed Band",@"Parametric",@"Convolution"]];
-    [mode selectItemAtIndex:ParametricIndex];
-    mode.target=self; mode.action=@selector(changeImpulse:); [v addSubview:mode];
-    bypassLabel=label(v,@"Bypass (dB)",NSMakeRect(20,665,110,24));
-    bypassSlider=[NSSlider sliderWithValue:0 minValue:-12 maxValue:0 target:self action:@selector(adjustBypass:)];
-    bypassSlider.frame=NSMakeRect(138,666,229,24);
-    bypassSlider.continuous=YES;
-    [v addSubview:bypassSlider];
-    bypassValue=number(v,NSMakeRect(375,664,78,25),self);
-    bypassValue.delegate=self;
-    bypassLabel.hidden=bypassValue.hidden=bypassSlider.hidden=YES;
+
     shelfEditor=[[NSView alloc] initWithFrame:NSMakeRect(NSMinX(response.frame),NSMinY(response.frame)-ShelfEditorHeight,NSWidth(response.frame),ShelfEditorHeight)];
     [v addSubview:shelfEditor];
     shelfEditor.hidden=YES;
@@ -1752,8 +1754,11 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         }
     }
     [self loadShelfSettings:nil];
+
     tapInfo=label(v,@"",NSMakeRect(20,52,610,22));
     tapInfo.hidden=YES;
+    status=label(v,@"Starting audio…",NSMakeRect(20,10,610,42));
+    status.maximumNumberOfLines=2;
     [v scrollPoint:NSMakePoint(0,830)];
     eqStatus=[NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     eqStatus.button.image=menuResponseIcon();
