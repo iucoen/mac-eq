@@ -19,6 +19,8 @@ typedef struct FIRSwap {
 
 typedef struct {
     double rate;
+    atomic_bool hardwarePassthrough;
+    _Atomic double passthroughTrim;
     atomic_bool badLayout;
     atomic_uint inputGapBlocks;
     size_t mismatchedFrames;
@@ -100,6 +102,14 @@ static inline OSStatus render(AudioObjectID device, const AudioTimeStamp *now,
             if (engine->mismatchedFrames>=engine->rate) atomic_store(&engine->badLayout,true);
         } else engine->mismatchedFrames=0;
         float *output=dst->mData;
+        if (atomic_load(&engine->hardwarePassthrough)) {
+            if (available) memmove(output,src->mData,available*stride);
+            memset(output+2*available,0,(frames-available)*stride);
+            double trim=atomic_load(&engine->passthroughTrim);
+            if (trim!=1) for (size_t i=0;i<2*available;i++) output[i]*=trim;
+            output_volume_apply(output,frames,engine->rate);
+            return noErr;
+        }
         if (available) renderEQ(engine,src->mData,output,available);
         if (available<frames) {
             static const float silence[512*2]={0};

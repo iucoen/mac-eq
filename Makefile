@@ -7,11 +7,11 @@ APP = mac-eq.app/Contents
 
 all: $(APP)/MacOS/mac-eq
 
-$(APP)/MacOS/mac-eq: App.m WaveIR.m WaveIR.h fir.h fir.o fft-convolute.o fft-real.o ResponseView.m ResponseView.h route.m route.h $(DSP) $(HEADERS) Info.plist AppIcon.icns
+$(APP)/MacOS/mac-eq: App.m WalkPlayProfile.m WaveIR.m WaveIR.h WalkPlayProfile.h fir.h fir.o fft-convolute.o fft-real.o ResponseView.m ResponseView.h route.m route.h $(DSP) $(HEADERS) Info.plist AppIcon.icns WalkPlayModels.h
 	mkdir -p $(APP)/MacOS $(APP)/Resources
 	cp AppIcon.icns $(APP)/Resources/
 	cp Info.plist $(APP)/Info.plist
-	$(CC) $(CFLAGS) -fobjc-arc App.m WaveIR.m fir.o fft-convolute.o fft-real.o ResponseView.m route.m $(DSP) -framework UniformTypeIdentifiers -framework AudioToolbox -framework Cocoa -framework Security -framework ApplicationServices -framework CoreAudio -o $@
+	$(CC) $(CFLAGS) -fobjc-arc App.m WalkPlayProfile.m WaveIR.m fir.o fft-convolute.o fft-real.o ResponseView.m route.m $(DSP) -framework UniformTypeIdentifiers -framework AudioToolbox -framework Cocoa -framework IOKit -framework Security -framework ApplicationServices -framework CoreAudio -o $@
 	codesign --force --sign "$(CODESIGN_IDENTITY)" mac-eq.app
 	touch mac-eq.app
 

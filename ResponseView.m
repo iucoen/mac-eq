@@ -50,7 +50,11 @@ static NSRect frequencyPlot(NSRect bounds) {
     double rate=_sampleRate>0 ? _sampleRate : 48000;
     NSRect plot=frequencyPlot(self.bounds);
     struct BiQuadIIRFilter stages[MAX_EQ_FILTERS];
-    EqualizerLoadFilters(&_preset,(unsigned)rate,stages);
+    int count=_preset.num_filters;
+    if (_hardwareStages) {
+        count=(int)MIN(MAX_EQ_FILTERS,_hardwareStages.length/sizeof(*stages));
+        [_hardwareStages getBytes:stages length:count*sizeof(*stages)];
+    } else EqualizerLoadFilters(&_preset,(unsigned)rate,stages);
     double limit=fmin(20000,rate/2);
     NSMutableArray<NSNumber *> *samples=[NSMutableArray array];
     for(int i=0;i<=640;i++) [samples addObject:@(20*pow(limit/20,i/640.0))];
@@ -64,7 +68,7 @@ static NSRect frequencyPlot(NSRect bounds) {
     NSPoint points[641+MAX_EQ_FILTERS];
     for(NSUInteger i=0;i<samples.count;i++) {
         double f=samples[i].doubleValue;
-        double db=responseDB(stages,_preset.num_filters,f,rate);
+        double db=responseDB(stages,count,f,rate);
         if (_eqEnabled && db+_preset.preamp>1e-8) clippingRisk=YES;
         points[i]=NSMakePoint(NSMinX(plot)+plot.size.width*log10(f/20)/3,db);
     }
@@ -84,7 +88,7 @@ static NSRect frequencyPlot(NSRect bounds) {
                 NSMakePoint(x,plot.origin.y-16),.5);
     }
     [NSColor.separatorColor setStroke]; grid.lineWidth=.6; [grid stroke];
-    caption(_fixedBand ? @"Fixed Band EQ response · Gain (dB)" : @"Parametric EQ response · Gain (dB)",NSMakePoint(plot.origin.x,NSMaxY(plot)+6),0);
+    caption(_hardwareStages ? @"Hardware EQ response · Gain (dB)" : _fixedBand ? @"Fixed Band EQ response · Gain (dB)" : @"Parametric EQ response · Gain (dB)",NSMakePoint(plot.origin.x,NSMaxY(plot)+6),0);
     caption(@"Frequency (Hz)",NSMakePoint(NSMidX(plot),0),.5);
     [NSGraphicsContext saveGraphicsState];
     NSRectClip(plot);

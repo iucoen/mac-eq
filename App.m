@@ -1,3 +1,4 @@
+#import "WalkPlayProfile.h"
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <ApplicationServices/ApplicationServices.h>
@@ -99,6 +100,8 @@ static BOOL readNumber(NSTextField *field,double *value) {
 // A knobless volume track, retaining NSSlider's tracking and accessibility.
 @interface HUDVolumeCell : NSSliderCell
 @end
+enum { EQOff, EQOn, EQDevice };
+
 @implementation HUDVolumeCell
 - (void)drawBarInside:(NSRect)rect flipped:(BOOL)flipped {
     (void)flipped;
@@ -158,7 +161,9 @@ static BOOL readNumber(NSTextField *field,double *value) {
     CFRunLoopSourceRef keySource;
     double beforeMute;
     NSPopUpButton *outputs, *type[Bands];
-    NSButton *enabled[Bands], *eqEnabled;
+    NSTextField *hardwareType[Bands];
+    NSButton *enabled[Bands];
+    BOOL softwareEQ;
     NSSlider *gain[Bands], *preampSlider;
     NSTextField *hz[Bands], *q[Bands], *db[Bands], *preampField, *status;
     struct EqualizerFilterParameter bands[Bands];
@@ -174,6 +179,15 @@ static BOOL readNumber(NSTextField *field,double *value) {
     BOOL useImpulseReference;
     Route *route;
     NSNumber *selected;
+    NSData *deviceProfile, *writtenProfile;
+    NSSegmentedControl *eqControl;
+    BOOL hardwareEnabled;
+    NSNumber *hardwareDevice;
+    WalkPlayDevice *walkPlay;
+    NSData *offloadedProfile;
+    NSString *offloadedName;
+    BOOL showingOffload;
+    double heldPreampDB;
     NSDictionary *devices;
     dispatch_queue_t audioQueue;
     NSTimer *timer;
@@ -295,7 +309,10 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     [self showVolumeHUD];
 }
 - (void)toggleMenuBarEQ:(id)sender {
-    if (eqEnabled.enabled) [eqEnabled performClick:sender];
+    if (eqControl.enabled && !hardwareEnabled) {
+        softwareEQ=[sender state]==NSControlStateValueOn;
+        [self publish];
+    }
 }
 - (void)adjustMenuVolume:(NSSlider *)sender {
     if (!volume.enabled) return;
@@ -351,8 +368,9 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     }
 }
 - (void)selectRecent:(NSMenuItem *)item {
-    if (!mode.enabled) return;
     NSDictionary *profile=item.representedObject;
+    if (hardwareEnabled) return;
+    if (!mode.enabled || busy) return;
     NSString *name=profile[@"name"];
     BOOL fir=[profile[@"mode"] isEqual:@"convolution"];
     if (fir) {
@@ -370,7 +388,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         } else {
             currentPreset=name;
             [self rememberPreset];
-            [self refreshPresetMenu];
+            if (hardwareEnabled) [self refreshHardwareControls]; else [self refreshPresetMenu];
         }
     }
 }
@@ -378,8 +396,8 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     statusMenuOpen=YES;
     [hideHUD invalidate];
     [volumeHUD orderOut:nil];
-    menuEQ.enabled=eqEnabled.enabled;
-    menuEQ.state=eqEnabled.state;
+    menuEQ.enabled=eqControl.enabled && !hardwareEnabled;
+    menuEQ.state=hardwareEnabled || softwareEQ;
     menuVolume.enabled=volume.enabled;
     menuVolume.doubleValue=volume.doubleValue;
 }
@@ -420,8 +438,8 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
                                          action:@selector(selectRecent:) keyEquivalent:@""];
         item.target=self;
         item.representedObject=profile;
-        item.enabled=mode.enabled;
-        item.state=[group isEqual:[self presetNamespace]] && [name isEqual:currentPreset];
+        item.enabled=!hardwareEnabled && mode.enabled;
+        item.state=!hardwareEnabled && [group isEqual:[self presetNamespace]] && [name isEqual:currentPreset];
     }
     if (!hasRecent)
         [menu addItemWithTitle:@"No recent presets" action:nil keyEquivalent:@""].enabled=NO;
@@ -561,17 +579,24 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     }
     bypassLabel.stringValue=@"Preamp (dB)";
     response.preset=p;
-    BOOL useEQ=eqEnabled.state==NSControlStateValueOn;
+    BOOL useEQ=softwareEQ;
+    eqControl.selectedSegment=hardwareEnabled ? EQDevice : (softwareEQ ? EQOn : EQOff);
+    BOOL audibleEQ=hardwareEnabled || softwareEQ;
     response.eqEnabled=firPlots.eqEnabled=useEQ;
-    if (menuEQ.state!=eqEnabled.state) {
-        if (statusMenuOpen) menuEQ.animator.state=eqEnabled.state;
-        else menuEQ.state=eqEnabled.state;
+    if (menuEQ.state!=audibleEQ) {
+        if (statusMenuOpen) menuEQ.animator.state=audibleEQ;
+        else menuEQ.state=hardwareEnabled || softwareEQ;
     }
-    NSString *state=useEQ ? @"EQ on" : @"EQ off";
-    eqStatus.button.alphaValue=useEQ ? 1 : 0.65;
+    NSString *state=hardwareEnabled ? @"Device EQ" : useEQ ? @"EQ on" : @"EQ off";
+    eqStatus.button.alphaValue=audibleEQ ? 1 : 0.65;
     eqStatus.button.accessibilityLabel=[NSString stringWithFormat:@"mac-eq, %@",state];
     eqStatus.button.toolTip=[NSString stringWithFormat:@"mac-eq · %@",state];
-    if (convolutionMode) [route setEQEnabled:eqEnabled.state==NSControlStateValueOn];
+    if (convolutionMode) [route setEQEnabled:softwareEQ];
+    response.hardwareStages=hardwareEnabled ? WalkPlayFilterStages(writtenProfile) : nil;
+    if (hardwareEnabled) {
+        response.preset=WalkPlayDecodeProfile(writtenProfile);
+        response.eqEnabled=YES;
+    }
     parametric_eq_publish(&p,useEQ && !emptyImpulse);
 }
 - (void)refreshEditor {
@@ -580,24 +605,47 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         fixedValues[i].stringValue=[NSString stringWithFormat:@"%+.1f",bands[i].gain];
     }
     for (int i=0;i<Bands;i++) {
-        enabled[i].state = active[i];
-        enabled[i].accessibilityLabel = [NSString stringWithFormat:@"Enable %u Hz band",bands[i].fc];
-        [type[i] selectItemAtIndex:bands[i].type-1];
-        hz[i].integerValue = bands[i].fc;
-        q[i].stringValue = [NSString stringWithFormat:@"%.7g",bands[i].q];
-        db[i].stringValue = [NSString stringWithFormat:@"%.7g",bands[i].gain];
-        gain[i].minValue = fmin(-24,bands[i].gain);
-        gain[i].maxValue = fmax(24,bands[i].gain);
-        gain[i].doubleValue = bands[i].gain;
-        BOOL hasGain = bands[i].type == PEAKING || bands[i].type == LOW_SHELF || bands[i].type == HIGH_SHELF;
-        gain[i].enabled = db[i].enabled = hasGain;
+        struct EqualizerFilterParameter band=bands[i];
+        BOOL on=active[i];
+        BOOL populated=!hardwareEnabled || WalkPlayReadBand(writtenProfile,i,&band,&on);
+        for (NSControl *c in @[enabled[i],type[i],hz[i],gain[i],db[i],q[i]]) {
+            if (hardwareEnabled) c.hidden=(NSUInteger)i>=walkPlay.bandCount;
+            if ([c isKindOfClass:NSTextField.class]) {
+                NSTextField *field=(NSTextField *)c;
+                field.enabled=YES;
+                field.editable=!hardwareEnabled;
+                field.selectable=YES;
+            } else c.enabled=!hardwareEnabled;
+        }
+        enabled[i].state=populated && on;
+        enabled[i].accessibilityLabel=populated ? [NSString stringWithFormat:@"Enable %u Hz band",band.fc] :
+                                                  [NSString stringWithFormat:@"Empty band %d",i+1];
+        [type[i] selectItemAtIndex:populated ? (NSInteger)band.type-1 : -1];
+        hardwareType[i].stringValue=hardwareEnabled && populated ? type[i].titleOfSelectedItem : @"";
+        hardwareType[i].hidden=!hardwareEnabled || (NSUInteger)i>=walkPlay.bandCount;
+        type[i].hidden=hardwareEnabled || convolutionMode || fixedBand;
+        hz[i].stringValue=populated ? [NSString stringWithFormat:@"%u",band.fc] : @"";
+        q[i].stringValue=populated ? [NSString stringWithFormat:hardwareEnabled ? @"%.2f" : @"%.7g",band.q] : @"";
+        db[i].stringValue=populated ? [NSString stringWithFormat:hardwareEnabled ? @"%.1f" : @"%.7g",band.gain] : @"";
+        double level=populated ? band.gain : 0;
+        gain[i].minValue=fmin(-24,level);
+        gain[i].maxValue=fmax(24,level);
+        gain[i].doubleValue=level;
+        BOOL hasGain=band.type==PEAKING || band.type==LOW_SHELF || band.type==HIGH_SHELF;
+        gain[i].enabled=!hardwareEnabled && hasGain;
+        db[i].enabled=hardwareEnabled || hasGain;
     }
-    preampField.stringValue = [NSString stringWithFormat:@"%.1f",preamp];
-    preampSlider.minValue = fmin(-24,preamp);
-    preampSlider.maxValue = 0;
-    preampSlider.doubleValue = preamp;
+    double level=hardwareEnabled ? WalkPlayDecodeProfile(writtenProfile).preamp : preamp;
+    preampField.stringValue=hardwareEnabled && !writtenProfile ? @"" : [NSString stringWithFormat:@"%.1f",level];
+    preampField.editable=!hardwareEnabled;
+    preampField.selectable=YES;
+    preampSlider.enabled=!hardwareEnabled;
+    preampSlider.minValue=fmin(-24,level);
+    preampSlider.maxValue=fmax(0,level);
+    preampSlider.doubleValue=level;
 }
 - (void)commit:(NSControl *)sender {
+    if (hardwareEnabled) return;
     if (sender==bypassValue) {
         if (!convolutionMode || !bypassSlider.enabled) return;
         double value;
@@ -636,6 +684,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     [self publish];
 }
 - (void)controlTextDidChange:(NSNotification *)note {
+    if (hardwareEnabled) return;
     NSTextField *field = note.object;
     if ([self isShelfField:field]) {
         if ([self updateShelfField:field]) [self publish];
@@ -672,10 +721,12 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     [self publish];
 }
 - (void)controlTextDidEndEditing:(NSNotification *)note {
+    if (hardwareEnabled) return;
     if ([self isShelfField:note.object]) [self editShelf:note.object];
     else [self commit:note.object];
 }
 - (void)slide:(NSSlider *)sender {
+    if (hardwareEnabled) return;
     if (fixedBand && sender!=preampSlider) {
         NSInteger i=sender.tag;
         active[i]=YES;
@@ -705,12 +756,116 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     }
     [outputs selectItemAtIndex:[outputs indexOfItemWithRepresentedObject:selected]];
 }
+- (void)refreshHardwareControls {
+    eqControl.enabled=!busy;
+    [eqControl setEnabled:deviceProfile && (hardwareEnabled || !convolutionMode) forSegment:EQDevice];
+    mode.enabled=!busy && !hardwareEnabled;
+    mode.menu.autoenablesItems=NO;
+    [mode itemAtIndex:ConvolutionIndex].enabled=!hardwareEnabled;
+    load.enabled=!busy && !hardwareEnabled;
+    [self updateEditorVisibility];
+    if (!hardwareEnabled) [self refreshImpulsePlot];
+    firPlots.hidden=hardwareEnabled || !convolutionMode;
+    if (hardwareEnabled) {
+        bypassLabel.hidden=bypassValue.hidden=bypassSlider.hidden=tapInfo.hidden=YES;
+        response.hidden=writtenProfile==nil;
+        response.fixedBand=NO;
+        response.sampleRate=96000;
+    } else {
+        response.sampleRate=route.runningRate;
+    }
+    [self refreshEditor];
+    [self publish];
+    [self refreshPresetMenu];
+}
+
+- (void)programHardware:(NSData *)profile offloaded:(BOOL)offloaded leaving:(BOOL)leaving {
+    if (busy || !deviceProfile) return;
+    if (!hardwareEnabled) heldPreampDB=fmin(0,preamp);
+    else if (writtenProfile && (leaving || WalkPlayDecodeProfile(profile).preamp!=WalkPlayDecodeProfile(writtenProfile).preamp))
+        heldPreampDB=fmin(heldPreampDB,WalkPlayDecodeProfile(writtenProfile).preamp);
+    [route setPassthroughPreampDB:heldPreampDB];
+    hardwareEnabled=YES;
+    [route setHardwarePassthrough:YES];
+    busy=YES;
+    outputs.enabled=rates.enabled=releaseButton.enabled=NO;
+    [self refreshHardwareControls];
+    status.stringValue=[NSString stringWithFormat:@"Programming %@…",devices[selected]];
+    dispatch_async(audioQueue,^{
+        NSString *error=[self->walkPlay writeProfile:profile];
+        dispatch_async(dispatch_get_main_queue(),^{
+            self->busy=NO;
+            if (!error) {
+                self->writtenProfile=profile;
+                self->showingOffload=offloaded;
+                if (offloaded) {
+                    self->offloadedProfile=profile;
+                    self->offloadedName=self->currentPreset ?: @"Manual";
+                }
+                self->hardwareEnabled=!leaving;
+            } else {
+                self->writtenProfile=nil;
+            }
+            self->outputs.enabled=self->rates.enabled=self->releaseButton.enabled=YES;
+            [self refreshHardwareControls];
+            [self->route setHardwarePassthrough:self->hardwareEnabled];
+            if (!error) {
+                self->heldPreampDB=0;
+                [self->route setPassthroughPreampDB:0];
+            }
+            self->status.stringValue=error ?: (leaving ? @"Software EQ · DAC profile verified flat." : @"Hardware passthrough · DAC profile verified.");
+        });
+    });
+}
+
+- (void)chooseEQState:(NSSegmentedControl *)sender {
+    if (busy) return;
+    NSInteger choice=sender.selectedSegment;
+    if (choice!=EQDevice && !hardwareEnabled) {
+        softwareEQ=choice==EQOn;
+        [self publish];
+        return;
+    }
+    if (!deviceProfile || (choice==EQDevice && hardwareEnabled)) return;
+    if (choice==EQDevice) {
+        [window makeFirstResponder:nil];
+        if (convolutionMode) {
+            [self refreshHardwareControls];
+        } else {
+            struct EqualizerPreset p={.preamp=preamp};
+            for (int i=0;i<Bands;i++) if (active[i]) p.filters[p.num_filters++]=bands[i];
+            NSData *encoded=nil;
+            NSString *error=[walkPlay encodePreset:p profile:&encoded];
+            if (error) { [self publish]; [self showPresetError:error]; return; }
+            [self programHardware:encoded offloaded:YES leaving:NO];
+        }
+    } else {
+        struct EqualizerPreset flat={.num_filters=(int)walkPlay.bandCount};
+        for (int i=0;i<Bands;i++)
+            flat.filters[i]=(struct EqualizerFilterParameter){PEAKING,fixedFrequencies[i],0,1.41f};
+        NSData *encoded=nil;
+        NSString *error=[walkPlay encodePreset:flat profile:&encoded];
+        if (error) { [self publish]; status.stringValue=error; return; }
+        softwareEQ=choice==EQOn;
+        [self programHardware:encoded offloaded:NO leaving:YES];
+    }
+}
+
 - (void)releaseDAC:(id)sender {
     if (!selected || busy) return;
     [self stopRouteWithMessage:@"DAC released. Select a USB DAC to resume playback."];
 }
 - (void)stopRouteWithMessage:(NSString *)message {
     busy=YES;
+    hardwareEnabled=NO;
+    hardwareDevice=nil;
+    walkPlay=nil;
+    deviceProfile=writtenProfile=nil;
+    offloadedProfile=nil;
+    offloadedName=nil;
+    showingOffload=NO;
+    [self refreshHardwareControls];
+    [self refreshPresetMenu];
     selected=nil;
     muteButton.enabled=volume.enabled=NO;
     releaseButton.enabled=outputs.enabled=rates.enabled=NO;
@@ -724,6 +879,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         dispatch_async(dispatch_get_main_queue(),^{
             self->busy=NO;
             self->outputs.enabled=YES;
+            [self refreshHardwareControls];
             self->status.stringValue=result;
         });
     });
@@ -764,6 +920,13 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         if (requestKeys) [self checkAccessibilityForBuild];
         return;
     }
+    NSString *outputName=devices[choice];
+    BOOL uniqueName=[devices allKeysForObject:outputName].count==1;
+    WalkPlayDevice *previousHID=walkPlay;
+    BOOL reuseHardwareSession= [choice isEqual:hardwareDevice] && deviceProfile;
+    BOOL previousPassthrough=hardwareEnabled;
+    NSData *previousProfile=deviceProfile;
+    NSNumber *previousDevice=hardwareDevice;
     NSNumber *prior=selected;
     double oldPosition=volume.doubleValue;
     double priorRate=[route runningRate];
@@ -772,17 +935,41 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     NSNumber *retryGain=(recovering || rate) ? @(oldPosition) : nil;
     muteButton.enabled=volume.enabled=NO;
     busy=YES;
-    outputs.enabled=NO;
+    eqControl.enabled=presetMenu.enabled=outputs.enabled=NO;
     status.stringValue=@"Starting audio…";
     dispatch_async(audioQueue,^{
         NSString *error=nil;
         NSNumber *running=choice;
         double initialLevel=0;
-        @try { initialLevel=[self->route start:choice.unsignedIntValue volumeOverride:retryGain rate:rate]; }
+        WalkPlayDevice *hid=reuseHardwareSession ? previousHID : (uniqueName ? [WalkPlayDevice deviceForOutputName:outputName] : nil);
+        NSData *profile=reuseHardwareSession ? previousProfile : nil;
+        BOOL passthrough=reuseHardwareSession && previousPassthrough;
+        @try {
+            if (hid && !reuseHardwareSession) {
+                profile=[hid readProfile];
+                if (!profile) [NSException raise:@"WalkPlay" format:@"Could not read the EQ profile on %@. Capture cancelled.",outputName];
+                struct EqualizerPreset captured=WalkPlayDecodeProfile(profile);
+                for (int i=0;i<captured.num_filters;i++) {
+                    struct EqualizerFilterParameter band=captured.filters[i];
+                    if (band.gain!=0 || band.type==LOW_PASS || band.type==HIGH_PASS) {
+                        passthrough=YES;
+                        break;
+                    }
+                }
+            }
+            if (![choice isEqual:prior] && prior) [self->route stopPlayback];
+            if (!reuseHardwareSession) [self->route setPassthroughPreampDB:0];
+            [self->route setHardwarePassthrough:passthrough];
+            initialLevel=[self->route start:choice.unsignedIntValue volumeOverride:retryGain rate:rate];
+        }
         @catch (NSException *e) {
             error=e.reason;
             running=nil;
             if (prior && (rate || ![prior isEqual:choice])) {
+                passthrough=previousPassthrough;
+                profile=previousProfile;
+                hid=previousHID;
+                [self->route setHardwarePassthrough:passthrough];
                 @try { initialLevel=[self->route start:prior.unsignedIntValue volumeOverride:@(oldPosition) rate:priorRate]; running=prior; }
                 @catch (NSException *ignored) { (void)ignored; }
             }
@@ -791,6 +978,18 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
             self->busy=NO;
             self->outputs.enabled=YES;
             self->selected=running;
+            self->walkPlay=running ? hid : nil;
+            self->deviceProfile=running ? profile : nil;
+            if (![running isEqual:previousDevice]) {
+                self->writtenProfile=self->deviceProfile;
+                self->offloadedProfile=nil;
+                self->offloadedName=nil;
+                self->showingOffload=NO;
+            }
+            self->hardwareDevice=self->deviceProfile ? running : nil;
+            self->hardwareEnabled=running && passthrough;
+            [self publish];
+            [self refreshPresetMenu];
             [self refreshImpulsePlot];
             self->response.sampleRate=running ? [self->route runningRate] : 0;
             [self->rates removeAllItems];
@@ -819,6 +1018,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
             }
             [self->outputs selectItemAtIndex:running ? [self->outputs indexOfItemWithRepresentedObject:running] : -1];
             self->status.stringValue=error ?: @"USB DAC clock · Exclusive playback. Select mac-eq in Sound Settings → Output.";
+            [self refreshHardwareControls];
             self->status.toolTip=self->status.stringValue;
             if (requestKeys && !error && [running isEqual:choice]) [self checkAccessibilityForBuild];
         });
@@ -885,6 +1085,15 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
 }
 - (void)refreshPresetMenu {
     [presetMenu removeAllItems];
+    if (hardwareEnabled) {
+        [presetMenu addItemWithTitle:@"Hardware · Original"];
+        if (offloadedProfile)
+            [presetMenu addItemWithTitle:[NSString stringWithFormat:@"Offloaded · %@",offloadedName]];
+        [presetMenu selectItemAtIndex:writtenProfile ? (showingOffload ? 1 : 0) : -1];
+        presetMenu.enabled=!busy && (offloadedProfile!=nil || writtenProfile==nil);
+        save.enabled=NO;
+        return;
+    }
     [presetMenu addItemWithTitle:@"Edit List…"];
     presetMenu.lastItem.tag=2;
     [presetMenu.menu addItem:NSMenuItem.separatorItem];
@@ -957,12 +1166,18 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
 }
 - (void)selectPreset:(id)sender {
     NSInteger command=presetMenu.selectedItem.tag;
+    NSString *name=presetMenu.selectedItem.representedObject;
+    if (hardwareEnabled) {
+        BOOL offloaded=presetMenu.indexOfSelectedItem==1;
+        if (!writtenProfile || showingOffload!=offloaded)
+            [self programHardware:offloaded ? offloadedProfile : deviceProfile offloaded:offloaded leaving:NO];
+        return;
+    }
     if (command) {
         [self refreshPresetMenu];
         if (command==1) [self selectManual]; else [self editPresetList];
         return;
     }
-    NSString *name=presetMenu.selectedItem.representedObject;
     if (!name) return;
     if (convolutionMode) {
         if (name && ![name isEqualToString:currentPreset])
@@ -1241,12 +1456,14 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
                          p->source_taps,p->source_rate/1000,p->prepared_taps,p->rate/1000,bypassReference];
 }
 - (void)updateEditorVisibility {
-    for (NSView *control in editorControls) control.hidden=convolutionMode;
-    for (NSView *control in bandTable) control.hidden=convolutionMode || fixedBand;
-    fixedEditor.hidden=convolutionMode || !fixedBand;
-    shelfEditor.hidden=!convolutionMode;
-    response.fixedBand=fixedBand;
-    [mode selectItemAtIndex:convolutionMode ? ConvolutionIndex : (fixedBand ? FixedBandIndex : ParametricIndex)];
+    BOOL fir=convolutionMode && !hardwareEnabled;
+    BOOL fixed=fixedBand && !hardwareEnabled;
+    for (NSView *control in editorControls) control.hidden=fir;
+    for (NSView *control in bandTable) control.hidden=fir || fixed;
+    fixedEditor.hidden=fir || !fixed;
+    shelfEditor.hidden=!fir;
+    response.fixedBand=fixed;
+    [mode selectItemAtIndex:fir ? ConvolutionIndex : (fixed ? FixedBandIndex : ParametricIndex)];
 }
 - (BOOL)selectBiquadEditor:(BOOL)fixed snapshot:(NSDictionary *)snapshot {
     [self rememberManual];
@@ -1284,9 +1501,10 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
 - (void)changeImpulse:(id)sender {
     NSInteger index=mode.indexOfSelectedItem;
     BOOL wantsFIR=index==ConvolutionIndex;
+    if (hardwareEnabled) return;
     if (!wantsFIR) {
         [self selectBiquadEditor:index==FixedBandIndex snapshot:nil];
-        if (!convolutionMode) return;
+        if (!convolutionMode) { if (hardwareEnabled) [self refreshHardwareControls]; return; }
     }
     [self prepareConvolution:wantsFIR url:nil preset:nil];
 }
@@ -1301,9 +1519,9 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         [window makeFirstResponder:nil];
     BOOL inheritLevel=convolutionMode && !wantsFIR && !parametricConfigured && !parametricName;
     BOOL enteringEmpty=wantsFIR && !convolutionMode && !cached && !url && !name;
-    if (wantsFIR) [route setEQEnabled:eqEnabled.state==NSControlStateValueOn];
-    eqEnabled.enabled=bypassValue.enabled=bypassSlider.enabled=NO;
-    mode.enabled=load.enabled=save.enabled=presetMenu.enabled=NO;
+    if (wantsFIR) [route setEQEnabled:softwareEQ];
+    bypassValue.enabled=bypassSlider.enabled=NO;
+    eqControl.enabled=mode.enabled=load.enabled=save.enabled=presetMenu.enabled=NO;
     [mode selectItemAtIndex:convolutionMode ? ConvolutionIndex : (fixedBand ? FixedBandIndex : ParametricIndex)];
     dispatch_async(audioQueue,^{
         WaveIR *candidate=nil;
@@ -1318,22 +1536,22 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
             [self->route setImpulse:candidate];
         } @catch (NSException *e) { error=e.reason; }
         dispatch_async(dispatch_get_main_queue(),^{
-            self->mode.enabled=self->load.enabled=self->eqEnabled.enabled=YES;
+            self->mode.enabled=self->load.enabled=YES;
             self->bypassValue.enabled=self->bypassSlider.enabled=self->convolutionMode && self->firPlots.plot!=nil;
             if (!error) {
                 if (self->convolutionMode) self->convolutionName=self->currentPreset;
                 else self->parametricName=self->currentPreset;
                 self->convolutionMode=wantsFIR;
                 if (enteringEmpty) {
-                    self->previousParametricEnable=self->eqEnabled.state==NSControlStateValueOn;
+                    self->previousParametricEnable=self->softwareEQ;
                     self->restoreParametricEnable=YES;
-                    self->eqEnabled.state=NSControlStateValueOff;
+                    self->softwareEQ=NO;
                 } else if (!wantsFIR && self->restoreParametricEnable) {
-                    self->eqEnabled.state=self->previousParametricEnable;
+                    self->softwareEQ=self->previousParametricEnable;
                     self->restoreParametricEnable=NO;
                 }
                 if (inheritLevel) {
-                    self->eqEnabled.state=NSControlStateValueOff;
+                    self->softwareEQ=NO;
                 }
                 if (!wantsFIR) [self refreshEditor];
                 self->useImpulseReference=wantsFIR && (entry || url);
@@ -1359,6 +1577,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
             }
             [self updateEditorVisibility];
             [self refreshPresetMenu];
+            [self refreshHardwareControls];
             if (error) [self showPresetError:error];
         });
     });
@@ -1398,9 +1617,9 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     [v addSubview:presetMenu];
     save=[NSButton buttonWithTitle:@"Save" target:self action:@selector(savePreset:)];
     save.frame=NSMakeRect(460,480,96,28); [v addSubview:save];
-    label(v,@"Sample rate",NSMakeRect(325,570,75,22));
-    rates=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(401,567,110,28)];
+    rates=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(402,567,109,28)];
     rates.enabled=NO; rates.target=self; rates.action=@selector(chooseRate:);
+    [rates setAccessibilityLabel:@"Sample rate"];
     [v addSubview:rates];
     label(v,@"Volume",NSMakeRect(20,526,110,22));
     volume=[NSSlider sliderWithValue:1 minValue:0 maxValue:1 target:self action:@selector(adjustVolume:)];
@@ -1414,7 +1633,7 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     beforeMute=volume.doubleValue;
     muteButton.enabled=volume.enabled=NO;
     label(v,@"USB DAC",NSMakeRect(20,570,65,22));
-    outputs=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(82,567,233,28)];
+    outputs=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(82,567,314,28)];
     outputs.target=self; outputs.action=@selector(choose:); [v addSubview:outputs];
     releaseButton=[NSButton buttonWithTitle:@"Release DAC" target:self action:@selector(releaseDAC:)];
     releaseButton.frame=NSMakeRect(517,567,113,28);
@@ -1423,14 +1642,19 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     load=[NSButton buttonWithTitle:@"Load…" target:self action:@selector(loadPreset:)];
     load.frame=NSMakeRect(558,480,72,28); [v addSubview:load];
     [editorControls addObject:label(v,@"Preamp (dB)",NSMakeRect(20,440,115,24))];
-    preampSlider=slider(v,NSMakeRect(138,441,273,24),self);
-    preampField=number(v,NSMakeRect(423,439,78,25),self); preampField.delegate=self;
+    preampSlider=slider(v,NSMakeRect(138,441,229,24),self);
+    preampField=number(v,NSMakeRect(375,439,78,25),self); preampField.delegate=self;
     [editorControls addObjectsFromArray:@[preampField,preampSlider]];
-    eqEnabled=[NSButton checkboxWithTitle:@"Enable EQ" target:self action:@selector(publish)];
-    eqEnabled.frame=NSMakeRect(530,439,100,25);
-    eqEnabled.state=NSControlStateValueOn;
-    eqEnabled.toolTip=@"Bypass the selected EQ mode. Preamp gain stays active.";
-    [v addSubview:eqEnabled];
+    softwareEQ=YES;
+    eqControl=[NSSegmentedControl segmentedControlWithLabels:@[@"Off",@"On",@"Device"]
+        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(chooseEQState:)];
+    eqControl.frame=NSMakeRect(465,438,165,28);
+    eqControl.accessibilityLabel=@"EQ processing";
+    [eqControl setToolTip:@"Apply software EQ" forSegment:EQOn];
+    [eqControl setToolTip:@"Bypass software EQ and retain preamp gain" forSegment:EQOff];
+    [eqControl setToolTip:@"Offload this preset to the DAC" forSegment:EQDevice];
+    [eqControl setEnabled:NO forSegment:EQDevice];
+    [v addSubview:eqControl];
     manualBands=[NSMutableDictionary dictionary];
     biquadDrafts=[NSMutableDictionary dictionary];
     biquadNames=[NSMutableDictionary dictionary];
@@ -1451,6 +1675,8 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
         [enabled[i] sizeToFit];
         [enabled[i] setFrameOrigin:NSMakePoint(round(columns[0]+(bandWidth-NSWidth(enabled[i].frame))/2),
                                               round(y+(25-NSHeight(enabled[i].frame))/2))]; [v addSubview:enabled[i]];
+        hardwareType[i]=label(v,@"",NSMakeRect(66,y+2,130,22));
+        hardwareType[i].hidden=YES;
         type[i]=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(60,y,138,26)];
         [type[i] addItemsWithTitles:types()]; type[i].target=self; type[i].action=@selector(commit:); [v addSubview:type[i]];
         hz[i]=number(v,NSMakeRect(204,y,84,24),self);
@@ -1498,10 +1724,10 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     mode.target=self; mode.action=@selector(changeImpulse:); [v addSubview:mode];
     bypassLabel=label(v,@"Bypass (dB)",NSMakeRect(20,665,110,24));
     bypassSlider=[NSSlider sliderWithValue:0 minValue:-12 maxValue:0 target:self action:@selector(adjustBypass:)];
-    bypassSlider.frame=NSMakeRect(138,666,273,24);
+    bypassSlider.frame=NSMakeRect(138,666,229,24);
     bypassSlider.continuous=YES;
     [v addSubview:bypassSlider];
-    bypassValue=number(v,NSMakeRect(423,664,78,25),self);
+    bypassValue=number(v,NSMakeRect(375,664,78,25),self);
     bypassValue.delegate=self;
     bypassLabel.hidden=bypassValue.hidden=bypassSlider.hidden=YES;
     shelfEditor=[[NSView alloc] initWithFrame:NSMakeRect(NSMinX(response.frame),NSMinY(response.frame)-ShelfEditorHeight,NSWidth(response.frame),ShelfEditorHeight)];

@@ -69,27 +69,33 @@ static BOOL writableOutput(AudioObjectID dev, AudioObjectPropertySelector select
     return AudioObjectHasProperty(dev,&a) && !AudioObjectIsPropertySettable(dev,&a,&writable) && writable;
 }
 
+static BOOL readOutputLevel(AudioObjectID dev, UInt32 channel, Float32 *level) {
+    if (!writableOutput(dev,kAudioDevicePropertyVolumeScalar,channel)) return NO;
+    AudioObjectPropertyAddress a={kAudioDevicePropertyVolumeScalar,kAudioDevicePropertyScopeOutput,channel};
+    UInt32 bytes=sizeof(*level);
+    return AudioObjectGetPropertyData(dev,&a,0,NULL,&bytes,level)==noErr &&
+           bytes==sizeof(*level) && isfinite(*level) && *level>=0 && *level<=1;
+}
+
 static double captureVolume(AudioObjectID dev,DACSettings *s) {
-    if (writableOutput(dev,kAudioDevicePropertyVolumeScalar,0)) {
-        s->channels[s->saved++]=0;
-    } else if (writableOutput(dev,kAudioDevicePropertyVolumeScalar,1) &&
-               writableOutput(dev,kAudioDevicePropertyVolumeScalar,2)) {
-        s->channels[s->saved++]=1;
-        s->channels[s->saved++]=2;
+    Float32 levels[2];
+    if (readOutputLevel(dev,0,&levels[0])) {
+        s->channels[0]=0;
+        s->saved=1;
+    } else if (readOutputLevel(dev,1,&levels[0]) && readOutputLevel(dev,2,&levels[1])) {
+        s->channels[0]=1;
+        s->channels[1]=2;
+        s->saved=2;
     } else return 1;
-    double position=0;
+    double position=s->saved==2 ? fmax(levels[0],levels[1]) : levels[0];
     for (unsigned i=0;i<s->saved;i++) {
-        AudioObjectPropertyAddress a={kAudioDevicePropertyVolumeScalar,kAudioDevicePropertyScopeOutput,s->channels[i]};
-        UInt32 bytes=sizeof(Float32);
-        check(AudioObjectGetPropertyData(dev,&a,0,NULL,&bytes,&s->balance[i]),@"Read DAC volume");
-        s->originalLevels[i]=s->balance[i];
-        position=fmax(position,s->balance[i]);
+        s->originalLevels[i]=levels[i];
+        s->balance[i]=position ? levels[i]/position : 1;
     }
-    for (unsigned i=0;i<s->saved;i++) s->balance[i]=position ? s->balance[i]/position : 1;
-    s->hasMute=writableOutput(dev,kAudioDevicePropertyMute,0);
     UInt32 muted=0;
-    if (s->hasMute)
-        check(get(dev,kAudioDevicePropertyMute,kAudioDevicePropertyScopeOutput,sizeof(muted),&muted),@"Read DAC mute");
+    s->hasMute=writableOutput(dev,kAudioDevicePropertyMute,0) &&
+        !get(dev,kAudioDevicePropertyMute,kAudioDevicePropertyScopeOutput,sizeof(muted),&muted);
+    if (!s->hasMute) muted=0;
     s->originalMute=muted;
     s->volumeCaptured=YES;
     return muted ? 0 : position;

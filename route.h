@@ -10,6 +10,8 @@
 @property(atomic,copy,readonly) NSData *impulsePlot;
 - (void)setImpulse:(WaveIR *)candidate;
 - (void)setBypassTrimDB:(double)db;
+- (void)setPassthroughPreampDB:(double)db;
+- (void)setHardwarePassthrough:(BOOL)enabled;
 - (void)setEQEnabled:(BOOL)enabled;
 - (double)start:(AudioObjectID)device;
 - (double)start:(AudioObjectID)device volumeOverride:(NSNumber *)gain;

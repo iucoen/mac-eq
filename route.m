@@ -15,7 +15,7 @@
     DACSettings settings;
 }
 - (instancetype)init {
-    if ((self = [super init])) { lock = -1; atomic_init(&engine.eqEnabled,true); atomic_init(&engine.bypassMultiplier,1); }
+    if ((self = [super init])) { lock = -1; atomic_init(&engine.passthroughTrim,1); atomic_init(&engine.eqEnabled,true); atomic_init(&engine.bypassMultiplier,1); }
     return self;
 }
 + (AudioObjectID)systemOutput { return defaultOutput(); }
@@ -65,7 +65,10 @@ static void matchRate(AudioObjectID device, Float64 rate) {
         if (nominalRate(device)==rate) return;
         usleep(10000);
     }
-    [NSException raise:@"AudioError" format:@"Device did not accept %.0f Hz.",rate];
+    NSString *name=stringProperty(device,kAudioObjectPropertyName);
+    double actual=nominalRate(device);
+    NSLog(@"mac-eq: %@ (object %u) rate change to %.0f Hz timed out at %.0f Hz",name,device,rate,actual);
+    [NSException raise:@"AudioError" format:@"%@ stayed at %.0f Hz after requesting %.0f Hz.",name,actual,rate];
 }
 
 static pid_t hogOwner(AudioObjectID device) {
@@ -92,6 +95,8 @@ static NSDictionary *publicEndpointSpec(NSString *anchor) {
     [NSException raise:@"AudioError" format:@"Clock selection did not take effect."];
 }
 - (void)setBypassTrimDB:(double)db { atomic_store(&engine.bypassMultiplier,pow(10,db/20)); }
+- (void)setPassthroughPreampDB:(double)db { atomic_store(&engine.passthroughTrim,pow(10,fmin(0,db)/20)); }
+- (void)setHardwarePassthrough:(BOOL)enabled { atomic_store(&engine.hardwarePassthrough,enabled); }
 - (void)setEQEnabled:(BOOL)enabled { atomic_store(&engine.eqEnabled,enabled); }
 static void disposeSwaps(FIRSwap *swap) {
     while (swap) {
