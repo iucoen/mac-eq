@@ -2,9 +2,10 @@
 #include <stdio.h>
 #include "eq.h"
 
-enum { FrequencyPanelHeight = 220, ShelfEditorHeight = 98 };
+enum { FrequencyPanelHeight = 220, AdjustmentEditorHeight = 326, ToneRowHeight = 36 };
 
 @interface ResponseView : NSView
+@property(nonatomic) double toneFrequency;
 @property(nonatomic) BOOL eqEnabled;
 @property(nonatomic) BOOL fixedBand;
 @property(nonatomic,copy) NSData *hardwareStages;
@@ -13,8 +14,9 @@ enum { FrequencyPanelHeight = 220, ShelfEditorHeight = 98 };
 @end
 
 @interface FIRPlotsView : NSView
+@property(nonatomic) double toneFrequency;
 @property(nonatomic) BOOL eqEnabled;
 @property(nonatomic,copy) NSData *plot;
 @property(nonatomic) double bypassTrimDB;
-@property(nonatomic) struct EqualizerPreset shelves;
+@property(nonatomic) struct EqualizerPreset adjustments;
 @end

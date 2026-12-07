@@ -15,7 +15,7 @@
     DACSettings settings;
 }
 - (instancetype)init {
-    if ((self = [super init])) { lock = -1; atomic_init(&engine.passthroughTrim,1); atomic_init(&engine.eqEnabled,true); atomic_init(&engine.bypassMultiplier,1); }
+    if ((self = [super init])) { lock = -1; atomic_init(&engine.toneHz,0); atomic_init(&engine.passthroughTrim,1); atomic_init(&engine.eqEnabled,true); atomic_init(&engine.bypassMultiplier,1); }
     return self;
 }
 + (AudioObjectID)systemOutput { return defaultOutput(); }
@@ -96,6 +96,7 @@ static NSDictionary *publicEndpointSpec(NSString *anchor) {
 }
 - (void)setBypassTrimDB:(double)db { atomic_store(&engine.bypassMultiplier,pow(10,db/20)); }
 - (void)setPassthroughPreampDB:(double)db { atomic_store(&engine.passthroughTrim,pow(10,fmin(0,db)/20)); }
+- (void)setToneFrequency:(double)hz { atomic_store(&engine.toneHz,hz); }
 - (void)setHardwarePassthrough:(BOOL)enabled { atomic_store(&engine.hardwarePassthrough,enabled); }
 - (void)setEQEnabled:(BOOL)enabled { atomic_store(&engine.eqEnabled,enabled); }
 static void disposeSwaps(FIRSwap *swap) {

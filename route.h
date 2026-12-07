@@ -8,6 +8,7 @@
 + (BOOL)isSystemOutput;
 - (void)prepare;
 @property(atomic,copy,readonly) NSData *impulsePlot;
+- (void)setToneFrequency:(double)hz;
 - (void)setImpulse:(WaveIR *)candidate;
 - (void)setBypassTrimDB:(double)db;
 - (void)setPassthroughPreampDB:(double)db;

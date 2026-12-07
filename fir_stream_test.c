@@ -123,8 +123,6 @@ static void checkPeakBypass(void) {
     const struct fir_plot *plot=fir_plot_data(s);
     assert(plot->source_taps==603 && plot->prepared_taps==603);
     for(int i=0;i<FIRPlotPoints;i++) {
-        assert(fabs(plot->delay_ms[i][0]-17./48)<1e-8);
-        assert(fabs(plot->delay_ms[i][1]-600./48)<1e-8);
         assert(fabs(plot->gain_db[i][0]-20*log10(.75))<1e-8);
         assert(fabs(plot->gain_db[i][1]-20*log10(.5))<1e-8);
     }

@@ -16,6 +16,6 @@ enum { FIRPlotPoints=641 };
 struct fir_plot {
     size_t source_taps, prepared_taps;
     double source_rate, rate, bypass_db, peak_ms[2], frequency[FIRPlotPoints];
-    float64x2_t gain_db[FIRPlotPoints], delay_ms[FIRPlotPoints];
+    float64x2_t gain_db[FIRPlotPoints];
 };
 const struct fir_plot *fir_plot_data(const struct fir_stream *stream);

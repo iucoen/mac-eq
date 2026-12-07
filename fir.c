@@ -24,7 +24,6 @@ size_t fir_warmup_frames(const struct fir_stream *s) { return s->hop+s->plot.pre
 
 const struct fir_plot *fir_plot_data(const struct fir_stream *s) { return &s->plot; }
 
-// Group delay in samples = Re{FFT(n*h[n]) / FFT(h[n])}. No phase unwrap.
 static bool analyze(struct fir_stream *s,const R *taps,size_t length,double rate) {
     size_t n=2;
     while (n<length || n<fmin(rate,524288)) n*=2;
@@ -55,26 +54,15 @@ static bool analyze(struct fir_stream *s,const R *taps,size_t length,double rate
         }
         s->plot.bypass_db = dbSum/weightSum;
         s->bypassGain = silent ? 0 : pow(10,s->plot.bypass_db/20);
-        fft_bin h[FIRPlotPoints];
-        size_t indexes[FIRPlotPoints];
         s->plot.rate=rate;
         double limit=fmin(20000,rate/2);
         for(int i=0;i<FIRPlotPoints;i++) {
             double f=20*pow(limit/20,(double)i/(FIRPlotPoints-1));
             size_t k=(size_t)fmin(n/2,round(f*n/rate));
-            indexes[i]=k;
             s->plot.frequency[i]=k*rate/n;
-            h[i]=bins[k];
-        }
-        for(size_t j=0;j<length;j++) input[j]=taps[j]*(double)j;
-        memset(input+length,0,(n-length)*sizeof(R));
-        fft_forward_real(plan,input,bins);
-        for(int i=0;i<FIRPlotPoints;i++) for(int ch=0;ch<2;ch++) {
-            double re=h[i].real[ch],im=h[i].imag[ch], power=re*re+im*im;
-            fft_bin d=bins[indexes[i]];
-            s->plot.gain_db[i][ch]=10*log10(fmax(power,1e-24));
-            s->plot.delay_ms[i][ch]=power>1e-24 ?
-                (re*d.real[ch]+im*d.imag[ch])/power*1000/rate : NAN;
+            R power=bins[k].real*bins[k].real+bins[k].imag*bins[k].imag;
+            for (int ch=0;ch<2;ch++)
+                s->plot.gain_db[i][ch]=10*log10(fmax(power[ch],1e-24));
         }
     }
     free(input); free(bins); fft_plan_destroy(plan);

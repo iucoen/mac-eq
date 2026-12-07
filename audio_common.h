@@ -19,6 +19,8 @@ typedef struct FIRSwap {
 
 typedef struct {
     double rate;
+    _Atomic double toneHz;
+    double tonePhase, toneMix, lastToneHz;
     atomic_bool hardwarePassthrough;
     _Atomic double passthroughTrim;
     atomic_bool badLayout;
@@ -102,25 +104,48 @@ static inline OSStatus render(AudioObjectID device, const AudioTimeStamp *now,
             if (engine->mismatchedFrames>=engine->rate) atomic_store(&engine->badLayout,true);
         } else engine->mismatchedFrames=0;
         float *output=dst->mData;
-        if (atomic_load(&engine->hardwarePassthrough)) {
+        bool hardware=atomic_load(&engine->hardwarePassthrough);
+        double hz=atomic_load(&engine->toneHz);
+        if (available<frames && !hardware && !hz)
+            atomic_fetch_add_explicit(&engine->inputGapBlocks,1,memory_order_relaxed);
+        if (hz>0 || engine->toneMix>0) {
+            if (hz>0) engine->lastToneHz=hz;
+            double step=2*M_PI*engine->lastToneHz/engine->rate;
+            double ramp=1/(.005*engine->rate);
+            const float *source=available ? src->mData : NULL;
+            for (size_t offset=0;offset<frames;) {
+                float input[512*2];
+                size_t n=MIN(frames-offset,512);
+                for (size_t i=0;i<n;i++) {
+                    engine->toneMix=hz>0 ? fmin(1,engine->toneMix+ramp) : fmax(0,engine->toneMix-ramp);
+                    double tone=0.25*sin(engine->tonePhase)*engine->toneMix;
+                    engine->tonePhase+=step;
+                    if (engine->tonePhase>=2*M_PI) engine->tonePhase-=2*M_PI;
+                    for (size_t ch=0;ch<2;ch++) {
+                        float sample=offset+i<available ? source[2*(offset+i)+ch] : 0;
+                        input[2*i+ch]=tone+(1-engine->toneMix)*sample;
+                    }
+                }
+                if (hardware) memcpy(output+2*offset,input,n*stride);
+                else renderEQ(engine,input,output+2*offset,n);
+                offset+=n;
+            }
+        } else if (hardware) {
             if (available) memmove(output,src->mData,available*stride);
             memset(output+2*available,0,(frames-available)*stride);
-            double trim=atomic_load(&engine->passthroughTrim);
-            if (trim!=1) for (size_t i=0;i<2*available;i++) output[i]*=trim;
-            output_volume_apply(output,frames,engine->rate);
-            return noErr;
-        }
-        if (available) renderEQ(engine,src->mData,output,available);
-        if (available<frames) {
+        } else {
             static const float silence[512*2]={0};
-            atomic_fetch_add_explicit(&engine->inputGapBlocks,1,memory_order_relaxed);
+            if (available) renderEQ(engine,src->mData,output,available);
             for (size_t offset=available;offset<frames;) {
                 size_t n=MIN(frames-offset,512);
                 renderEQ(engine,silence,output+2*offset,n);
                 offset+=n;
             }
         }
-        parametric_eq_process(output,output,frames,engine->rate);
+        if (hardware) {
+            double trim=atomic_load(&engine->passthroughTrim);
+            if (trim!=1) for (size_t i=0;i<2*frames;i++) output[i]*=trim;
+        } else parametric_eq_process(output,output,frames,engine->rate);
         output_volume_apply(output,frames,engine->rate);
         return noErr;
     }
