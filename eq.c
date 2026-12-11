@@ -118,6 +118,9 @@ ParseFilterType(const char *str)
   check_type(PEAKING, "PK");
   check_type(LOW_PASS, "LP");
   check_type(HIGH_PASS, "HP");
+  check_type(BAND_PASS, "BP");
+  check_type(NOTCH, "NO");
+  check_type(ALL_PASS, "AP");
   check_type(LOW_SHELF, "LS");
   check_type(HIGH_SHELF, "HS");
   if (strcasecmp(str, "LSC") == 0) return LOW_SHELF;
@@ -173,16 +176,18 @@ ParseFilterParams(struct EqualizerFilterParameter *filter, char *params, bool *e
     next_token();
     skip_token("dB");
 
-    skip_token("Q");
-    char *end = NULL;
-    filter->q = token ? strtof(token, &end) : 0;
-    if (!token || *end || !EqualizerValidQ(filter->q)) {
-      if (*enabled) return -1;
-      filter->q = 1.41f;
-    }
   } else {
     filter->gain = 0;
     filter->q = M_SQRT1_2;
+    if (!token || strcasecmp(token, "Q") != 0) return 0;
+  }
+
+  skip_token("Q");
+  char *end = NULL;
+  filter->q = token ? strtof(token, &end) : 0;
+  if (!token || *end || !EqualizerValidQ(filter->q)) {
+    if (*enabled) return -1;
+    filter->q = 1.41f;
   }
 
 #undef skip_token

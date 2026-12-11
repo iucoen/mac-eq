@@ -1385,6 +1385,37 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     }
     editingNames=nil;
 }
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action==@selector(exportPreset:))
+        return mode.enabled && !convolutionMode && !hardwareEnabled && !busy;
+    return YES;
+}
+- (void)exportPreset:(id)sender {
+    if (![window makeFirstResponder:nil]) return;
+    NSMutableString *text=[NSMutableString stringWithFormat:@"Preamp: %.1f dB\n",preamp];
+    static const char *const codes[]={
+        [PEAKING]="PK", [LOW_PASS]="LP", [HIGH_PASS]="HP", [BAND_PASS]="BP",
+        [LOW_SHELF]="LSC", [HIGH_SHELF]="HSC", [NOTCH]="NO", [ALL_PASS]="AP"
+    };
+    for (int i=0;i<Bands;i++) {
+        struct EqualizerFilterParameter band=bands[i];
+        [text appendFormat:@"Filter %d: %@ %s Fc %u Hz",i+1,active[i] ? @"ON" : @"OFF",
+                           codes[band.type],band.fc];
+        if (band.type==PEAKING || band.type==LOW_SHELF || band.type==HIGH_SHELF)
+            [text appendFormat:@" Gain %@ dB",@(band.gain)];
+        [text appendFormat:@" Q %@\n",@(band.q)];
+    }
+    NSSavePanel *panel=[NSSavePanel savePanel];
+    panel.extensionHidden=NO;
+    panel.prompt=@"Export";
+    NSString *name=currentPreset ?: (fixedBand ? @"Fixed Band" : @"Parametric");
+    name=[name stringByReplacingOccurrencesOfString:@"/" withString:@"-"];
+    panel.nameFieldStringValue=[name.lowercaseString hasSuffix:@".txt"] ? name : [name stringByAppendingPathExtension:@"txt"];
+    if ([panel runModal]!=NSModalResponseOK) return;
+    NSError *error=nil;
+    if (![text writeToURL:panel.URL atomically:YES encoding:NSUTF8StringEncoding error:&error])
+        [self showPresetError:error.localizedDescription];
+}
 - (void)loadPreset:(id)sender {
     NSOpenPanel *panel=[NSOpenPanel openPanel];
     panel.allowedContentTypes=convolutionMode ? @[UTTypeWAV] : @[UTTypePlainText];
@@ -1620,6 +1651,8 @@ static CGEventRef mediaKeyCallback(CGEventTapProxy proxy,CGEventType type,CGEven
     [appItem.submenu addItemWithTitle:@"Quit mac-eq" action:@selector(terminate:) keyEquivalent:@"q"];
     NSMenuItem *file=[NSMenuItem new]; [menu addItem:file];
     file.submenu=[[NSMenu alloc] initWithTitle:@"File"];
+    [file.submenu addItemWithTitle:@"Export…" action:@selector(exportPreset:) keyEquivalent:@""].target=self;
+    [file.submenu addItem:NSMenuItem.separatorItem];
     [file.submenu addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
     NSMenuItem *edit=[NSMenuItem new]; [menu addItem:edit]; edit.submenu=[[NSMenu alloc] initWithTitle:@"Edit"];
     for (NSArray *item in @[@[@"Cut",@"cut:",@"x"],@[@"Copy",@"copy:",@"c"],@[@"Paste",@"paste:",@"v"],@[@"Select All",@"selectAll:",@"a"]])
